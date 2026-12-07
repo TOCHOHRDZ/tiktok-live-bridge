@@ -1,13 +1,18 @@
 
-const express = require("express");
-const http = require("http");
-const WebSocket = require("ws");
+import express from "express";
+import http from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
+import {
+  TikTokLiveConnection,
+  WebcastEvent,
+  ControlEvent
+} from "tiktok-live-connector";
 
 const app = express();
 app.use(express.json());
 
 const server = http.createServer(app);
-const wss = new WebSocket.Server({
+const wss = new WebSocketServer({
   server,
   path: "/ws"
 });
@@ -15,11 +20,21 @@ const wss = new WebSocket.Server({
 const PORT = process.env.PORT || 10000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY;
 
+function broadcast(data) {
+  const message = JSON.stringify(data);
+
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(message);
+    }
+  });
+}
+
 app.get("/", (req, res) => {
   res.json({
     status: "online",
     name: "TikTok Live Bridge",
-    websocket: "/ws"
+    tiktok: process.env.TIKTOK_USERNAME || "not configured"
   });
 });
 
@@ -28,16 +43,10 @@ app.get("/health", (req, res) => {
 });
 
 wss.on("connection", (socket) => {
-  console.log("APK conectada");
-
   socket.send(JSON.stringify({
     type: "connected",
-    message: "Bridge conectado correctamente"
+    message: "Bridge conectado"
   }));
-
-  socket.on("close", () => {
-    console.log("APK desconectada");
-  });
 });
 
 app.post("/publish", (req, res) => {
@@ -48,33 +57,57 @@ app.post("/publish", (req, res) => {
     });
   }
 
-  const message = {
-    type: "comment",
-    username: req.body.username || "Usuario",
-    text: req.body.text || ""
-  };
+  const text = String(req.body.text || "").slice(0, 500);
 
-  if (!message.text) {
+  if (!text.trim()) {
     return res.status(400).json({
       error: "Comentario vacío"
     });
   }
 
-  let sent = 0;
-
-  wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(JSON.stringify(message));
-      sent++;
-    }
+  broadcast({
+    type: "comment",
+    username: String(req.body.username || "Usuario"),
+    text
   });
 
-  res.json({
-    success: true,
-    delivered: sent
-  });
+  res.json({ success: true });
 });
 
+async function connectTikTok() {
+  const username = process.env.TIKTOK_USERNAME;
+
+  if (!username) {
+    console.log("Falta configurar TIKTOK_USERNAME");
+    return;
+  }
+
+  const connection = new TikTokLiveConnection(username);
+
+  connection.on(WebcastEvent.CHAT, (event) => {
+    const comment = {
+      type: "comment",
+      username: event.user?.displayId || "Usuario",
+      text: event.content || ""
+    };
+
+    console.log(comment);
+    broadcast(comment);
+  });
+
+  connection.on(ControlEvent.ERROR, ({ info, exception }) => {
+    console.error("TikTok:", info, exception);
+  });
+
+  try {
+    const state = await connection.connect();
+    console.log("TikTok conectado. Room:", state.roomId);
+  } catch (error) {
+    console.error("No se pudo conectar a TikTok:", error);
+  }
+}
+
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("Bridge activo en puerto " + PORT);
+  console.log("Bridge activo en puerto", PORT);
+  connectTikTok();
 });
