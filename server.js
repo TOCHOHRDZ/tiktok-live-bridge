@@ -23,12 +23,27 @@ const BRIDGE_KEY = process.env.BRIDGE_KEY;
 const recentComments = [];
 let nextCommentId = 1;
 
-function recordComment(username, text) {
+// Estado actual de la conexión hacia TikTok Live
+let activeLiveId = process.env.TIKTOK_USERNAME ? String(process.env.TIKTOK_USERNAME).trim() : "";
+let activeConnection = null;
+let isTikTokConnected = false;
+let activeRoomId = null;
+let lastTikTokError = null;
+let switchQueue = Promise.resolve();
+
+function normalizeUsername(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^@+/, "");
+}
+
+function recordComment(username, text, liveId) {
   const cleanText = String(text || "");
   if (!cleanText.trim()) return null;
 
   const entry = {
     id: nextCommentId++,
+    liveId: liveId || activeLiveId || "",
     username: String(username || "Usuario"),
     text: cleanText
   };
@@ -51,11 +66,126 @@ function broadcast(data) {
   });
 }
 
+async function disconnectCurrentTikTok() {
+  isTikTokConnected = false;
+  activeRoomId = null;
+
+  if (activeConnection) {
+    try {
+      activeConnection.removeAllListeners();
+    } catch {
+      // Ignora errores al limpiar listeners
+    }
+    try {
+      await activeConnection.disconnect();
+    } catch {
+      // Ignora errores al desconectar
+    }
+    activeConnection = null;
+  }
+}
+
+function setActiveLive(requestedUsername) {
+  const cleanUser = normalizeUsername(requestedUsername);
+
+  switchQueue = switchQueue.then(async () => {
+    if (!cleanUser) {
+      await disconnectCurrentTikTok();
+      activeLiveId = "";
+      lastTikTokError = "Falta ID del Live";
+      return;
+    }
+
+    if (cleanUser === activeLiveId && activeConnection && isTikTokConnected) {
+      return;
+    }
+
+    await disconnectCurrentTikTok();
+    activeLiveId = cleanUser;
+    lastTikTokError = null;
+
+    try {
+      const connection = new TikTokLiveConnection(cleanUser, {
+        processInitialData: true
+      });
+      activeConnection = connection;
+
+      connection.on(WebcastEvent.CHAT, (event) => {
+        const usernameChat =
+          event?.user?.displayId ||
+          event?.user?.uniqueId ||
+          event?.uniqueId ||
+          "Usuario";
+        const textChat = event?.comment || event?.content || "";
+        const stored = recordComment(usernameChat, textChat, cleanUser);
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: usernameChat,
+            text: textChat
+          };
+
+          console.log(payload);
+          broadcast(payload);
+        }
+      });
+
+      connection.on(ControlEvent.ERROR, (err) => {
+        const msg = err?.info || err?.message || String(err || "Error de TikTok");
+        lastTikTokError = msg;
+        console.error("TikTok event error:", msg);
+      });
+
+      connection.on(ControlEvent.DISCONNECT, () => {
+        if (activeConnection === connection) {
+          isTikTokConnected = false;
+          activeRoomId = null;
+        }
+        console.log("Desconectado de TikTok Live:", cleanUser);
+      });
+
+      const state = await connection.connect();
+      if (activeConnection === connection) {
+        isTikTokConnected = true;
+        activeRoomId = state?.roomId || null;
+        lastTikTokError = null;
+      }
+      console.log("TikTok conectado a @" + cleanUser + ". Room:", state?.roomId);
+      broadcast({
+        type: "status",
+        connected: true,
+        liveId: cleanUser,
+        roomId: state?.roomId || null
+      });
+    } catch (error) {
+      const msg = error?.message || String(error);
+      isTikTokConnected = false;
+      activeRoomId = null;
+      lastTikTokError = msg;
+      console.error("No se pudo conectar a TikTok (@" + cleanUser + "):", msg);
+      broadcast({
+        type: "status",
+        connected: false,
+        liveId: cleanUser,
+        error: msg
+      });
+    }
+  });
+
+  return switchQueue;
+}
+
 app.get("/", (req, res) => {
   res.json({
     status: "online",
     name: "TikTok Live Bridge",
-    tiktok: process.env.TIKTOK_USERNAME || "not configured"
+    tiktok: activeLiveId || "not configured",
+    connected: isTikTokConnected,
+    roomId: activeRoomId,
+    lastError: lastTikTokError
   });
 });
 
@@ -63,14 +193,23 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-// Endpoint para que la APK consulte comentarios nuevos sin WebSocket
-app.get("/comments", (req, res) => {
+// Endpoint para que la APK consulte comentarios nuevos y sincronice el ID del Live
+app.get("/comments", async (req, res) => {
+  const requestedLiveId = normalizeUsername(req.query.liveId || "");
+  if (requestedLiveId && requestedLiveId !== activeLiveId) {
+    await setActiveLive(requestedLiveId);
+  }
+
   const afterRaw = Number(req.query.after ?? 0);
   const afterId = Number.isFinite(afterRaw) && afterRaw >= 0 ? afterRaw : 0;
   const items = recentComments.filter((c) => c.id > afterId);
 
   res.json({
     lastId: nextCommentId - 1,
+    liveId: activeLiveId,
+    connected: isTikTokConnected,
+    roomId: activeRoomId,
+    error: lastTikTokError,
     comments: items
   });
 });
@@ -78,16 +217,22 @@ app.get("/comments", (req, res) => {
 wss.on("connection", (socket) => {
   socket.send(JSON.stringify({
     type: "connected",
-    message: "Bridge conectado"
+    message: "Bridge conectado",
+    liveId: activeLiveId,
+    connected: isTikTokConnected
   }));
 
-  socket.on("message", (raw) => {
+  socket.on("message", async (raw) => {
     try {
       const data = JSON.parse(raw.toString());
       if (data.type === "subscribe" && data.liveId) {
+        await setActiveLive(data.liveId);
         socket.send(JSON.stringify({
-          status: "subscribed",
-          liveId: String(data.liveId)
+          type: "subscribed",
+          liveId: activeLiveId,
+          connected: isTikTokConnected,
+          roomId: activeRoomId,
+          error: lastTikTokError
         }));
       }
     } catch {
@@ -111,10 +256,13 @@ app.post("/publish", (req, res) => {
   }
 
   const username = String(req.body?.username || "Usuario");
-  recordComment(username, text);
+  const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
+  const stored = recordComment(username, text, targetLive);
 
   broadcast({
     type: "comment",
+    id: stored ? stored.id : undefined,
+    liveId: targetLive,
     username,
     text
   });
@@ -122,47 +270,11 @@ app.post("/publish", (req, res) => {
   res.json({ success: true });
 });
 
-async function connectTikTok() {
-  const username = process.env.TIKTOK_USERNAME;
-
-  if (!username) {
-    console.log("Falta configurar TIKTOK_USERNAME");
-    return;
-  }
-
-  try {
-    const connection = new TikTokLiveConnection(username, {
-      processInitialData: true
-    });
-
-    connection.on(WebcastEvent.CHAT, (event) => {
-      const usernameChat = event?.user?.displayId || event?.user?.uniqueId || "Usuario";
-      const textChat = event?.comment || event?.content || "";
-      const stored = recordComment(usernameChat, textChat);
-
-      const payload = {
-        type: "comment",
-        id: stored ? stored.id : undefined,
-        username: usernameChat,
-        text: textChat
-      };
-
-      console.log(payload);
-      broadcast(payload);
-    });
-
-    connection.on(ControlEvent.ERROR, (err) => {
-      console.error("TikTok event error:", err?.info || err);
-    });
-
-    const state = await connection.connect();
-    console.log("TikTok conectado. Room:", state?.roomId);
-  } catch (error) {
-    console.error("No se pudo conectar a TikTok:", error);
-  }
-}
-
 server.listen(PORT, "0.0.0.0", () => {
   console.log("Bridge activo en puerto", PORT);
-  connectTikTok();
+  if (activeLiveId) {
+    setActiveLive(activeLiveId);
+  } else {
+    console.log("Esperando liveId desde la APK o variable TIKTOK_USERNAME");
+  }
 });
