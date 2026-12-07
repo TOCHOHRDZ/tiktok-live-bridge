@@ -19,6 +19,28 @@ const wss = new WebSocketServer({
 const PORT = process.env.PORT || 10000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY;
 
+// Historial en memoria para el polling HTTP de la APK (/comments?after=...)
+const recentComments = [];
+let nextCommentId = 1;
+
+function recordComment(username, text) {
+  const cleanText = String(text || "");
+  if (!cleanText.trim()) return null;
+
+  const entry = {
+    id: nextCommentId++,
+    username: String(username || "Usuario"),
+    text: cleanText
+  };
+
+  recentComments.push(entry);
+  if (recentComments.length > 150) {
+    recentComments.shift();
+  }
+
+  return entry;
+}
+
 function broadcast(data) {
   const message = JSON.stringify(data);
 
@@ -41,32 +63,59 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+// Endpoint para que la APK consulte comentarios nuevos sin WebSocket
+app.get("/comments", (req, res) => {
+  const afterRaw = Number(req.query.after ?? 0);
+  const afterId = Number.isFinite(afterRaw) && afterRaw >= 0 ? afterRaw : 0;
+  const items = recentComments.filter((c) => c.id > afterId);
+
+  res.json({
+    lastId: nextCommentId - 1,
+    comments: items
+  });
+});
+
 wss.on("connection", (socket) => {
   socket.send(JSON.stringify({
     type: "connected",
     message: "Bridge conectado"
   }));
+
+  socket.on("message", (raw) => {
+    try {
+      const data = JSON.parse(raw.toString());
+      if (data.type === "subscribe" && data.liveId) {
+        socket.send(JSON.stringify({
+          status: "subscribed",
+          liveId: String(data.liveId)
+        }));
+      }
+    } catch {
+      // Ignora mensajes que no sean JSON válido
+    }
+  });
 });
 
 app.post("/publish", (req, res) => {
-  if (!BRIDGE_KEY ||
-      req.headers["x-bridge-key"] !== BRIDGE_KEY) {
+  if (!BRIDGE_KEY || req.headers["x-bridge-key"] !== BRIDGE_KEY) {
     return res.status(401).json({
       error: "No autorizado"
     });
   }
 
-  const text = String(req.body.text || "").slice(0, 500);
-
+  const text = String(req.body?.text || "").slice(0, 500);
   if (!text.trim()) {
     return res.status(400).json({
       error: "Comentario vacío"
     });
   }
 
+  const username = String(req.body?.username || "Usuario");
+  recordComment(username, text);
+
   broadcast({
     type: "comment",
-    username: String(req.body.username || "Usuario"),
+    username,
     text
   });
 
@@ -87,22 +136,27 @@ async function connectTikTok() {
     });
 
     connection.on(WebcastEvent.CHAT, (event) => {
-      const comment = {
+      const usernameChat = event?.user?.displayId || event?.user?.uniqueId || "Usuario";
+      const textChat = event?.comment || event?.content || "";
+      const stored = recordComment(usernameChat, textChat);
+
+      const payload = {
         type: "comment",
-        username: event.user?.displayId || "Usuario",
-        text: event.content || ""
+        id: stored ? stored.id : undefined,
+        username: usernameChat,
+        text: textChat
       };
 
-      console.log(comment);
-      broadcast(comment);
+      console.log(payload);
+      broadcast(payload);
     });
 
-    connection.on(ControlEvent.ERROR, ({ info, exception }) => {
-      console.error("TikTok:", info, exception);
+    connection.on(ControlEvent.ERROR, (err) => {
+      console.error("TikTok event error:", err?.info || err);
     });
 
     const state = await connection.connect();
-    console.log("TikTok conectado. Room:", state.roomId);
+    console.log("TikTok conectado. Room:", state?.roomId);
   } catch (error) {
     console.error("No se pudo conectar a TikTok:", error);
   }
