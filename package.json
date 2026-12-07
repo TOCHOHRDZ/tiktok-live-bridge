@@ -1,14 +1,17 @@
-# tiktok-live-bridge
+
 {
   "name": "tiktok-live-bridge",
   "version": "1.0.0",
-  "description": "TikTok Live WebSocket Bridge",
-  "main": "server.js",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "express": "^4.21.2",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "tiktok-live-connector": "^2.5.0"
   }
 }
