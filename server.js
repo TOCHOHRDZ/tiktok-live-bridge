@@ -1,4 +1,3 @@
-
 import express from "express";
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
@@ -82,24 +81,26 @@ async function connectTikTok() {
     return;
   }
 
-  const connection = new TikTokLiveConnection(username);
-
-  connection.on(WebcastEvent.CHAT, (event) => {
-    const comment = {
-      type: "comment",
-      username: event.user?.displayId || "Usuario",
-      text: event.content || ""
-    };
-
-    console.log(comment);
-    broadcast(comment);
-  });
-
-  connection.on(ControlEvent.ERROR, ({ info, exception }) => {
-    console.error("TikTok:", info, exception);
-  });
-
   try {
+    const connection = new TikTokLiveConnection(username, {
+      processInitialData: true
+    });
+
+    connection.on(WebcastEvent.CHAT, (event) => {
+      const comment = {
+        type: "comment",
+        username: event.user?.displayId || "Usuario",
+        text: event.content || ""
+      };
+
+      console.log(comment);
+      broadcast(comment);
+    });
+
+    connection.on(ControlEvent.ERROR, ({ info, exception }) => {
+      console.error("TikTok:", info, exception);
+    });
+
     const state = await connection.connect();
     console.log("TikTok conectado. Room:", state.roomId);
   } catch (error) {
