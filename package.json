@@ -13,6 +13,6 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.21.2",
-    "tiktok-live-connector": "^1.2.4"
+    "tiktok-live-connector": "^2.5.0"
   }
 }
