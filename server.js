@@ -39,7 +39,24 @@ function normalizeUsername(raw) {
     .replace(/^@+/, "");
 }
 
-function recordComment(username, text, liveId, kind = "comment") {
+function extractAvatarUrl(userObj) {
+  if (!userObj || typeof userObj !== "object") return "";
+  if (Array.isArray(userObj.profilePictureUrl) && userObj.profilePictureUrl[0]) {
+    return String(userObj.profilePictureUrl[0]);
+  }
+  if (Array.isArray(userObj.profilePicture?.url) && userObj.profilePicture.url[0]) {
+    return String(userObj.profilePicture.url[0]);
+  }
+  if (Array.isArray(userObj.avatarThumb) && userObj.avatarThumb[0]) {
+    return String(userObj.avatarThumb[0]);
+  }
+  if (typeof userObj.profilePictureUrl === "string") {
+    return userObj.profilePictureUrl;
+  }
+  return "";
+}
+
+function recordComment(username, text, liveId, kind = "comment", avatarUrl = "") {
   const cleanText = String(text || "");
   const cleanKind = String(kind || "comment");
   if (!cleanText.trim() && cleanKind === "comment") return null;
@@ -49,7 +66,8 @@ function recordComment(username, text, liveId, kind = "comment") {
     liveId: liveId || activeLiveId || "",
     username: String(username || "Usuario"),
     text: cleanText,
-    kind: cleanKind
+    kind: cleanKind,
+    avatarUrl: String(avatarUrl || "")
   };
 
   recentComments.push(entry);
@@ -121,7 +139,8 @@ function setActiveLive(requestedUsername) {
           event?.uniqueId ||
           "Usuario";
         const textChat = event?.comment || event?.content || "";
-        const stored = recordComment(usernameChat, textChat, cleanUser, "comment");
+        const avatarChat = extractAvatarUrl(event?.user);
+        const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat);
 
         if (stored) {
           const payload = {
@@ -130,7 +149,8 @@ function setActiveLive(requestedUsername) {
             liveId: cleanUser,
             username: usernameChat,
             text: textChat,
-            kind: "comment"
+            kind: "comment",
+            avatarUrl: avatarChat
           };
 
           console.log(payload);
@@ -148,7 +168,8 @@ function setActiveLive(requestedUsername) {
           event?.giftName ||
           event?.extendedGiftInfo?.name ||
           "Regalo";
-        const stored = recordComment(usernameGift, giftName, cleanUser, "gift");
+        const avatarGift = extractAvatarUrl(event?.user);
+        const stored = recordComment(usernameGift, giftName, cleanUser, "gift", avatarGift);
 
         if (stored) {
           const payload = {
@@ -157,7 +178,8 @@ function setActiveLive(requestedUsername) {
             liveId: cleanUser,
             username: usernameGift,
             text: giftName,
-            kind: "gift"
+            kind: "gift",
+            avatarUrl: avatarGift
           };
 
           console.log(payload);
@@ -171,7 +193,8 @@ function setActiveLive(requestedUsername) {
           event?.user?.uniqueId ||
           event?.uniqueId ||
           "Usuario";
-        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow");
+        const avatarFollow = extractAvatarUrl(event?.user);
+        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow);
 
         if (stored) {
           const payload = {
@@ -180,7 +203,8 @@ function setActiveLive(requestedUsername) {
             liveId: cleanUser,
             username: usernameFollow,
             text: "Te siguió",
-            kind: "follow"
+            kind: "follow",
+            avatarUrl: avatarFollow
           };
 
           console.log(payload);
@@ -312,8 +336,9 @@ app.post("/publish", (req, res) => {
   }
 
   const username = String(req.body?.username || "Usuario");
+  const avatarUrl = String(req.body?.avatarUrl || "");
   const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
-  const stored = recordComment(username, text, targetLive, kind);
+  const stored = recordComment(username, text, targetLive, kind, avatarUrl);
 
   broadcast({
     type: "comment",
@@ -321,7 +346,8 @@ app.post("/publish", (req, res) => {
     liveId: targetLive,
     username,
     text,
-    kind
+    kind,
+    avatarUrl
   });
 
   res.json({ success: true });
