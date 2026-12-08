@@ -1,203 +1,609 @@
 import express from "express";
-import cors from "cors";
-import { WebcastPushConnection } from "tiktok-live-connector";
+import http from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
+import {
+  TikTokLiveConnection,
+  WebcastEvent,
+  ControlEvent
+} from "tiktok-live-connector";
 
 const app = express();
-app.use(cors());
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
-const rooms = new Map();
+const server = http.createServer(app);
+const wss = new WebSocketServer({
+  server,
+  path: "/ws"
+});
 
-function getRoom(liveId) {
-  const key = String(liveId || "").trim().replace(/^@+/, "");
-  if (!rooms.has(key)) {
-    rooms.set(key, {
-      liveId: key,
-      connected: false,
-      error: "",
-      lastId: 0,
-      comments: [],
-      connection: null,
-      connecting: false
-    });
-  }
-  return rooms.get(key);
+const PORT = process.env.PORT || 10000;
+const BRIDGE_KEY = process.env.BRIDGE_KEY;
+
+// Historial en memoria para el polling HTTP de la APK (/comments?after=...&liveId=...)
+const recentComments = [];
+let nextCommentId = 1;
+
+// Acumulador de taps y datos de perfil por usuario
+const userStats = new Map();
+
+// Estado actual de la conexión hacia TikTok Live
+let activeLiveId = process.env.TIKTOK_USERNAME
+  ? String(process.env.TIKTOK_USERNAME).trim().replace(/^@+/, "")
+  : "";
+let activeConnection = null;
+let isTikTokConnected = false;
+let activeRoomId = null;
+let lastTikTokError = null;
+let switchQueue = Promise.resolve();
+
+function normalizeUsername(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^@+/, "");
 }
 
-function pushEvent(room, payload) {
-  room.lastId += 1;
+function firstNonEmptyString(candidates) {
+  for (const item of candidates) {
+    if (typeof item === "string" && item.trim()) {
+      return item.trim();
+    }
+  }
+  return "";
+}
+
+function extractUsername(event) {
+  const candidates = [
+    event?.user?.nickname,
+    event?.user?.uniqueId,
+    event?.user?.displayId,
+    event?.sender?.nickname,
+    event?.sender?.uniqueId,
+    event?.nickname,
+    event?.uniqueId,
+    event?.displayId
+  ];
+  return firstNonEmptyString(candidates) || "Usuario";
+}
+
+function extractAvatarUrlFromObject(obj) {
+  if (!obj || typeof obj !== "object") return "";
+
+  const fields = [
+    obj.profilePictureUrl,
+    obj.profilePicture?.url,
+    obj.profilePicture?.urls,
+    obj.profilePicture,
+    obj.avatarThumb,
+    obj.avatarThumb?.url,
+    obj.avatarThumb?.urls,
+    obj.avatarMedium,
+    obj.avatarMedium?.url,
+    obj.avatarLarge,
+    obj.avatarLarge?.url
+  ];
+
+  for (const field of fields) {
+    if (Array.isArray(field)) {
+      const found = firstNonEmptyString(field);
+      if (found) return found;
+    } else if (typeof field === "string" && field.trim().startsWith("http")) {
+      return field.trim();
+    }
+  }
+
+  return "";
+}
+
+function extractAvatarUrl(event) {
+  return (
+    extractAvatarUrlFromObject(event?.user) ||
+    extractAvatarUrlFromObject(event?.sender) ||
+    extractAvatarUrlFromObject(event) ||
+    ""
+  );
+}
+
+function extractGiftCoins(event) {
+  const rawUnitCoins =
+    event?.gift?.diamondCount ??
+    event?.diamondCount ??
+    event?.extendedGiftInfo?.diamondCount ??
+    event?.giftCoins ??
+    event?.coins ??
+    0;
+  const unitCoins = Number(rawUnitCoins);
+  const safeUnit = Number.isFinite(unitCoins) && unitCoins > 0 ? unitCoins : 0;
+
+  const rawRepeat = event?.repeatCount ?? 1;
+  const repeat = Number(rawRepeat);
+  const safeRepeat = Number.isFinite(repeat) && repeat > 0 ? Math.floor(repeat) : 1;
+
+  // Si repeatEnd es true o repeatCount > 1, multiplica monedas del regalo por repetición
+  const totalCoins = event?.repeatEnd ? safeUnit * safeRepeat : safeUnit * safeRepeat;
+  return Math.max(0, Math.floor(totalCoins || safeUnit));
+}
+
+function shouldTriggerDanceGift(giftName, coins) {
+  const lower = String(giftName || "").toLowerCase();
+  const isCapibara = lower.includes("capibara") || lower.includes("capybara");
+  const isOver30Coins = Number(coins || 0) > 30;
+  return isCapibara || isOver30Coins;
+}
+
+function getOrCreateUserStat(username, avatarUrl = "") {
+  const cleanName = String(username || "").trim() || "Usuario";
+  const key = cleanName.toLowerCase();
+
+  let stat = userStats.get(key);
+  if (!stat) {
+    stat = {
+      username: cleanName,
+      avatarUrl: "",
+      taps: 0
+    };
+    userStats.set(key, stat);
+  }
+
+  if (cleanName && cleanName.toLowerCase() !== "usuario") {
+    stat.username = cleanName;
+  }
+  if (avatarUrl && String(avatarUrl).trim().startsWith("http")) {
+    stat.avatarUrl = String(avatarUrl).trim();
+  }
+
+  return stat;
+}
+
+function addUserTaps(username, count = 1, avatarUrl = "") {
+  const stat = getOrCreateUserStat(username, avatarUrl);
+  const parsed = Number(count);
+  const delta = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1;
+  stat.taps = Number(stat.taps || 0) + delta;
+  return stat;
+}
+
+function recordComment(username, text, liveId, kind = "comment", avatarUrl = "", extra = {}) {
+  const cleanText = String(text || "");
+  const cleanKind = String(kind || "comment");
+  if (!cleanText.trim() && cleanKind === "comment") return null;
+
+  const stat = getOrCreateUserStat(username, avatarUrl);
+  const finalUsername = stat.username || String(username || "Usuario");
+  const finalAvatar = stat.avatarUrl || String(avatarUrl || "");
+  const currentTaps = Number(stat.taps || 0);
+
   const entry = {
-    id: room.lastId,
-    kind: payload.kind || "comment",
-    text: payload.text || "",
-    uniqueId: payload.uniqueId || "",
-    displayId: payload.displayId || "",
-    nickname: payload.nickname || "Usuario",
-    avatarUrl: payload.avatarUrl || "",
-    likeCount: Number(payload.likeCount || 1),
-    coins: Number(payload.coins || 0),
-    triggerDance: Boolean(payload.triggerDance || false)
+    id: nextCommentId++,
+    liveId: liveId || activeLiveId || "",
+    username: finalUsername,
+    text: cleanText,
+    kind: cleanKind,
+    avatarUrl: finalAvatar,
+    taps: currentTaps,
+    likeCount: currentTaps,
+    tapCount: currentTaps,
+    ...extra
   };
-  room.comments.push(entry);
-  if (room.comments.length > 500) {
-    room.comments.splice(0, room.comments.length - 500);
+
+  recentComments.push(entry);
+  if (recentComments.length > 200) {
+    recentComments.shift();
+  }
+
+  return entry;
+}
+
+function broadcast(data) {
+  const message = JSON.stringify(data);
+
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(message);
+    }
+  });
+}
+
+async function disconnectCurrentTikTok() {
+  isTikTokConnected = false;
+  activeRoomId = null;
+
+  if (activeConnection) {
+    try {
+      activeConnection.removeAllListeners();
+    } catch {
+      // Ignora errores al limpiar listeners
+    }
+    try {
+      await activeConnection.disconnect();
+    } catch {
+      // Ignora errores al desconectar
+    }
+    activeConnection = null;
   }
 }
 
-function connectToLive(liveId) {
-  const cleanId = String(liveId || "").trim().replace(/^@+/, "");
-  if (!cleanId) return;
+function setActiveLive(requestedUsername) {
+  const cleanUser = normalizeUsername(requestedUsername);
 
-  const room = getRoom(cleanId);
-  if (room.connecting || room.connected) return;
-
-  room.connecting = true;
-  room.error = "";
-
-  const tiktokChatConnection = new WebcastPushConnection(cleanId, {
-    processInitialData: true,
-    enableExtendedGiftInfo: true
-  });
-
-  room.connection = tiktokChatConnection;
-
-  tiktokChatConnection
-    .connect()
-    .then((state) => {
-      room.connecting = false;
-      room.connected = true;
-      room.error = "";
-      console.log(`Conectado a ${cleanId} (roomId: ${state.roomId})`);
-    })
-    .catch((err) => {
-      room.connecting = false;
-      room.connected = false;
-      room.error = err && err.message ? err.message : String(err);
-      console.error(`Error conectando a ${cleanId}:`, room.error);
-    });
-
-  tiktokChatConnection.on("chat", (data) => {
-    const uniqueId = data?.uniqueId || "";
-    const nickname = data?.nickname || uniqueId || "Usuario";
-    const commentText = data?.comment || data?.text || data?.message || "";
-    const avatarUrl =
-      data?.profilePictureUrl ||
-      data?.userDetails?.profilePictureUrls?.[0] ||
-      "";
-
-    pushEvent(room, {
-      kind: "comment",
-      text: commentText,
-      uniqueId,
-      displayId: uniqueId,
-      nickname,
-      avatarUrl
-    });
-  });
-
-  tiktokChatConnection.on("like", (data) => {
-    const uniqueId = data?.uniqueId || "";
-    const nickname = data?.nickname || uniqueId || "Usuario";
-    const avatarUrl = data?.profilePictureUrl || "";
-    pushEvent(room, {
-      kind: "like",
-      text: "like",
-      uniqueId,
-      displayId: uniqueId,
-      nickname,
-      avatarUrl,
-      likeCount: data?.likeCount || 1
-    });
-  });
-
-  tiktokChatConnection.on("follow", (data) => {
-    const uniqueId = data?.uniqueId || "";
-    const nickname = data?.nickname || uniqueId || "Seguidor";
-    const avatarUrl = data?.profilePictureUrl || "";
-    pushEvent(room, {
-      kind: "follow",
-      text: "siguió el live",
-      uniqueId,
-      displayId: uniqueId,
-      nickname,
-      avatarUrl
-    });
-  });
-
-  tiktokChatConnection.on("gift", (data) => {
-    const uniqueId = data?.uniqueId || "";
-    const nickname = data?.nickname || uniqueId || "Usuario";
-    const avatarUrl = data?.profilePictureUrl || "";
-    const giftName = data?.giftName || data?.extendedGiftInfo?.name || "Regalo";
-    const coins =
-      Number(data?.diamondCount || data?.extendedGiftInfo?.diamondCount || 0) *
-      Number(data?.repeatCount || 1);
-    const lowerName = String(giftName).toLowerCase();
-    const isDance =
-      lowerName.includes("capibara") ||
-      lowerName.includes("capybara") ||
-      coins > 30;
-
-    if (data?.giftType === 1 && !data?.repeatEnd) {
+  switchQueue = switchQueue.then(async () => {
+    if (!cleanUser) {
+      await disconnectCurrentTikTok();
+      activeLiveId = "";
+      lastTikTokError = "Falta ID del Live";
       return;
     }
 
-    pushEvent(room, {
-      kind: isDance ? "baile" : "gift",
-      text: giftName,
-      uniqueId,
-      displayId: uniqueId,
-      nickname,
-      avatarUrl,
-      coins,
-      triggerDance: isDance
-    });
+    if (cleanUser === activeLiveId && activeConnection && isTikTokConnected) {
+      return;
+    }
+
+    await disconnectCurrentTikTok();
+    activeLiveId = cleanUser;
+    lastTikTokError = null;
+
+    try {
+      const connection = new TikTokLiveConnection(cleanUser, {
+        processInitialData: true
+      });
+      activeConnection = connection;
+
+      connection.on(WebcastEvent.LIKE, (event) => {
+        const usernameLike = extractUsername(event);
+        const avatarLike = extractAvatarUrl(event);
+        const rawCount =
+          event?.likeCount ??
+          event?.totalLikeCount ??
+          event?.tapCount ??
+          event?.repeatCount ??
+          event?.count ??
+          1;
+        const parsedCount = Number(rawCount);
+        const tapDelta = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 1;
+
+        const stat = addUserTaps(usernameLike, tapDelta, avatarLike);
+
+        console.log("[LIKE/TAP]", {
+          username: stat.username,
+          added: tapDelta,
+          totalTaps: stat.taps
+        });
+
+        broadcast({
+          type: "like",
+          liveId: cleanUser,
+          username: stat.username,
+          avatarUrl: stat.avatarUrl,
+          likeCount: tapDelta,
+          tapCount: tapDelta,
+          taps: stat.taps
+        });
+      });
+
+      connection.on(WebcastEvent.CHAT, (event) => {
+        const usernameChat = extractUsername(event);
+        const textChat = event?.comment || event?.content || "";
+        const avatarChat = extractAvatarUrl(event);
+        const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat);
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: stored.username,
+            text: textChat,
+            kind: "comment",
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
+          };
+
+          console.log("[CHAT]", {
+            id: payload.id,
+            username: payload.username,
+            text: payload.text,
+            taps: payload.taps
+          });
+          broadcast(payload);
+        }
+      });
+
+      connection.on(WebcastEvent.GIFT, (event) => {
+        const usernameGift = extractUsername(event);
+        const giftName =
+          event?.giftName ||
+          event?.extendedGiftInfo?.name ||
+          event?.gift?.name ||
+          "Regalo";
+        const avatarGift = extractAvatarUrl(event);
+        const coins = extractGiftCoins(event);
+        const triggerDance = shouldTriggerDanceGift(giftName, coins);
+        const effectiveKind = triggerDance ? "baile" : "gift";
+
+        const stored = recordComment(
+          usernameGift,
+          giftName,
+          cleanUser,
+          effectiveKind,
+          avatarGift,
+          {
+            coins,
+            diamondCount: coins,
+            triggerDance
+          }
+        );
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: stored.username,
+            text: giftName,
+            kind: effectiveKind,
+            coins,
+            diamondCount: coins,
+            triggerDance,
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
+          };
+
+          console.log("[GIFT]", {
+            id: payload.id,
+            username: payload.username,
+            text: payload.text,
+            coins: payload.coins,
+            triggerDance: payload.triggerDance,
+            hasAvatar: Boolean(payload.avatarUrl)
+          });
+          broadcast(payload);
+        }
+      });
+
+      connection.on(WebcastEvent.FOLLOW, (event) => {
+        const usernameFollow = extractUsername(event);
+        const avatarFollow = extractAvatarUrl(event);
+
+        if (usernameFollow === "Usuario" || !avatarFollow) {
+          try {
+            console.log("[FOLLOW_RAW]", JSON.stringify(event).slice(0, 800));
+          } catch {
+            // Ignora si hay referencias circulares
+          }
+        }
+
+        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow);
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: stored.username,
+            text: "Te siguió",
+            kind: "follow",
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
+          };
+
+          console.log("[FOLLOW]", {
+            id: payload.id,
+            username: payload.username,
+            avatarUrl: payload.avatarUrl || "(sin avatar)"
+          });
+          broadcast(payload);
+        }
+      });
+
+      connection.on(ControlEvent.ERROR, (err) => {
+        const msg = err?.info || err?.message || String(err || "Error de TikTok");
+        lastTikTokError = msg;
+        console.error("TikTok event error:", msg);
+      });
+
+      connection.on(ControlEvent.DISCONNECT, () => {
+        if (activeConnection === connection) {
+          isTikTokConnected = false;
+          activeRoomId = null;
+        }
+        console.log("Desconectado de TikTok Live:", cleanUser);
+      });
+
+      const state = await connection.connect();
+      if (activeConnection === connection) {
+        isTikTokConnected = true;
+        activeRoomId = state?.roomId || null;
+        lastTikTokError = null;
+      }
+      console.log("TikTok conectado a @" + cleanUser + ". Room:", state?.roomId);
+      broadcast({
+        type: "status",
+        connected: true,
+        liveId: cleanUser,
+        roomId: state?.roomId || null
+      });
+    } catch (error) {
+      const msg = error?.message || String(error);
+      isTikTokConnected = false;
+      activeRoomId = null;
+      lastTikTokError = msg;
+      console.error("No se pudo conectar a TikTok (@" + cleanUser + "):", msg);
+      broadcast({
+        type: "status",
+        connected: false,
+        liveId: cleanUser,
+        error: msg
+      });
+    }
   });
 
-  tiktokChatConnection.on("disconnected", () => {
-    room.connected = false;
-    room.connecting = false;
-    console.log(`Desconectado de ${cleanId}`);
-  });
-
-  tiktokChatConnection.on("error", (err) => {
-    room.error = err && err.message ? err.message : String(err);
-  });
+  return switchQueue;
 }
 
 app.get("/", (req, res) => {
-  res.json({ ok: true, service: "tiktok-live-bridge" });
-});
-
-app.get("/comments", (req, res) => {
-  const after = Number(req.query.after || 0);
-  const liveId = String(req.query.liveId || "").trim().replace(/^@+/, "");
-
-  if (!liveId) {
-    return res.status(400).json({
-      connected: false,
-      error: "Falta liveId",
-      lastId: 0,
-      comments: []
-    });
-  }
-
-  const room = getRoom(liveId);
-  if (!room.connected && !room.connecting) {
-    connectToLive(liveId);
-  }
-
-  const filtered = room.comments.filter((c) => c.id > after);
-
   res.json({
-    connected: room.connected,
-    error: room.error,
-    lastId: room.lastId,
-    comments: filtered
+    status: "online",
+    name: "TikTok Live Bridge",
+    tiktok: activeLiveId || "not configured",
+    connected: isTikTokConnected,
+    roomId: activeRoomId,
+    lastError: lastTikTokError
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Servidor corriendo en puerto ${PORT}`);
+app.get("/health", (req, res) => {
+  res.json({ status: "ok" });
+});
+
+app.get("/info", (req, res) => {
+  const rawUser = normalizeUsername(req.query.username || "");
+  const key = rawUser.toLowerCase();
+  const stat = key ? userStats.get(key) : null;
+
+  res.json({
+    found: Boolean(stat),
+    username: stat?.username || rawUser || "Usuario",
+    avatarUrl: stat?.avatarUrl || "",
+    taps: Number(stat?.taps || 0)
+  });
+});
+
+// Endpoint para que la APK consulte eventos nuevos y sincronice el ID del Live
+app.get("/comments", async (req, res) => {
+  const requestedLiveId = normalizeUsername(req.query.liveId || "");
+  if (requestedLiveId && requestedLiveId !== activeLiveId) {
+    await setActiveLive(requestedLiveId);
+  }
+
+  const afterRaw = Number(req.query.after ?? 0);
+  const afterId = Number.isFinite(afterRaw) && afterRaw >= 0 ? afterRaw : 0;
+  const items = recentComments
+    .filter((c) => c.id > afterId)
+    .map((c) => {
+      const key = String(c.username || "Usuario").trim().toLowerCase();
+      const stat = userStats.get(key);
+      const currentTaps = stat ? Number(stat.taps || 0) : Number(c.taps || 0);
+      const currentAvatar = (stat && stat.avatarUrl) || c.avatarUrl || "";
+      const currentUsername = (stat && stat.username) || c.username || "Usuario";
+
+      return {
+        ...c,
+        username: currentUsername,
+        avatarUrl: currentAvatar,
+        taps: currentTaps,
+        likeCount: currentTaps,
+        tapCount: currentTaps
+      };
+    });
+
+  res.json({
+    lastId: nextCommentId - 1,
+    liveId: activeLiveId,
+    connected: isTikTokConnected,
+    roomId: activeRoomId,
+    error: lastTikTokError,
+    comments: items
+  });
+});
+
+wss.on("connection", (socket) => {
+  socket.send(JSON.stringify({
+    type: "connected",
+    message: "Bridge conectado",
+    liveId: activeLiveId,
+    connected: isTikTokConnected
+  }));
+
+  socket.on("message", async (raw) => {
+    try {
+      const data = JSON.parse(raw.toString());
+      if (data.type === "subscribe" && data.liveId) {
+        await setActiveLive(data.liveId);
+        socket.send(JSON.stringify({
+          type: "subscribed",
+          liveId: activeLiveId,
+          connected: isTikTokConnected,
+          roomId: activeRoomId,
+          error: lastTikTokError
+        }));
+      }
+    } catch {
+      // Ignora mensajes que no sean JSON válido
+    }
+  });
+});
+
+app.post("/publish", (req, res) => {
+  if (!BRIDGE_KEY || req.headers["x-bridge-key"] !== BRIDGE_KEY) {
+    return res.status(401).json({
+      error: "No autorizado"
+    });
+  }
+
+  const kind = String(req.body?.kind || "comment").trim() || "comment";
+  const text = String(req.body?.text || "").slice(0, 500);
+  if (!text.trim() && kind === "comment") {
+    return res.status(400).json({
+      error: "Comentario vacío"
+    });
+  }
+
+  const username = String(req.body?.username || "Usuario");
+  const avatarUrl = String(req.body?.avatarUrl || "");
+  const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
+
+  if (kind === "like" || kind === "tap") {
+    const stat = addUserTaps(username, req.body?.likeCount ?? req.body?.tapCount ?? req.body?.count ?? 1, avatarUrl);
+    broadcast({
+      type: "like",
+      liveId: targetLive,
+      username: stat.username,
+      avatarUrl: stat.avatarUrl,
+      taps: stat.taps
+    });
+    return res.json({ success: true, taps: stat.taps });
+  }
+
+  const coins = Number(req.body?.coins ?? req.body?.diamondCount ?? 0) || 0;
+  const triggerDance =
+    kind === "baile" ||
+    Boolean(req.body?.triggerDance) ||
+    shouldTriggerDanceGift(text, coins);
+  const effectiveKind = triggerDance && kind === "gift" ? "baile" : kind;
+
+  const stored = recordComment(username, text, targetLive, effectiveKind, avatarUrl, {
+    coins,
+    diamondCount: coins,
+    triggerDance
+  });
+
+  broadcast({
+    type: "comment",
+    id: stored ? stored.id : undefined,
+    liveId: targetLive,
+    username: stored ? stored.username : username,
+    text,
+    kind: effectiveKind,
+    coins,
+    diamondCount: coins,
+    triggerDance,
+    avatarUrl: stored ? stored.avatarUrl : avatarUrl,
+    taps: stored ? stored.taps : 0
+  });
+
+  res.json({ success: true });
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log("Bridge activo en puerto", PORT);
+  if (activeLiveId) {
+    setActiveLive(activeLiveId);
+  } else {
+    console.log("Esperando liveId desde la APK o variable TIKTOK_USERNAME");
+  }
 });
