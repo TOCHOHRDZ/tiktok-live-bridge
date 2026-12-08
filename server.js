@@ -1,6 +1,6 @@
 import express from "express";
 import cors from "cors";
-import { TikTokLiveConnection, WebcastEvent } from "tiktok-live-connector";
+import { WebcastPushConnection } from "tiktok-live-connector";
 
 const app = express();
 app.use(cors());
@@ -10,7 +10,7 @@ const PORT = process.env.PORT || 3000;
 const rooms = new Map();
 
 function getRoom(liveId) {
-  const key = String(liveId || "").trim();
+  const key = String(liveId || "").trim().replace(/^@+/, "");
   if (!rooms.has(key)) {
     rooms.set(key, {
       liveId: key,
@@ -55,14 +55,14 @@ function connectToLive(liveId) {
   room.connecting = true;
   room.error = "";
 
-  const connection = new TikTokLiveConnection(cleanId, {
+  const tiktokChatConnection = new WebcastPushConnection(cleanId, {
     processInitialData: true,
     enableExtendedGiftInfo: true
   });
 
-  room.connection = connection;
+  room.connection = tiktokChatConnection;
 
-  connection
+  tiktokChatConnection
     .connect()
     .then((state) => {
       room.connecting = false;
@@ -77,15 +77,13 @@ function connectToLive(liveId) {
       console.error(`Error conectando a ${cleanId}:`, room.error);
     });
 
-  connection.on(WebcastEvent.CHAT, (data) => {
-    const userObj = data?.user || data?.sender || {};
-    const uniqueId = data?.uniqueId || userObj?.uniqueId || "";
-    const nickname = data?.nickname || userObj?.nickname || uniqueId || "Usuario";
+  tiktokChatConnection.on("chat", (data) => {
+    const uniqueId = data?.uniqueId || "";
+    const nickname = data?.nickname || uniqueId || "Usuario";
     const commentText = data?.comment || data?.text || data?.message || "";
     const avatarUrl =
       data?.profilePictureUrl ||
-      userObj?.profilePictureUrl ||
-      userObj?.avatarThumb?.urlList?.[0] ||
+      data?.userDetails?.profilePictureUrls?.[0] ||
       "";
 
     pushEvent(room, {
@@ -98,11 +96,10 @@ function connectToLive(liveId) {
     });
   });
 
-  connection.on(WebcastEvent.LIKE, (data) => {
-    const userObj = data?.user || {};
-    const uniqueId = data?.uniqueId || userObj?.uniqueId || "";
-    const nickname = data?.nickname || userObj?.nickname || uniqueId || "Usuario";
-    const avatarUrl = data?.profilePictureUrl || userObj?.profilePictureUrl || "";
+  tiktokChatConnection.on("like", (data) => {
+    const uniqueId = data?.uniqueId || "";
+    const nickname = data?.nickname || uniqueId || "Usuario";
+    const avatarUrl = data?.profilePictureUrl || "";
     pushEvent(room, {
       kind: "like",
       text: "like",
@@ -114,11 +111,10 @@ function connectToLive(liveId) {
     });
   });
 
-  connection.on(WebcastEvent.FOLLOW, (data) => {
-    const userObj = data?.user || {};
-    const uniqueId = data?.uniqueId || userObj?.uniqueId || "";
-    const nickname = data?.nickname || userObj?.nickname || uniqueId || "Seguidor";
-    const avatarUrl = data?.profilePictureUrl || userObj?.profilePictureUrl || "";
+  tiktokChatConnection.on("follow", (data) => {
+    const uniqueId = data?.uniqueId || "";
+    const nickname = data?.nickname || uniqueId || "Seguidor";
+    const avatarUrl = data?.profilePictureUrl || "";
     pushEvent(room, {
       kind: "follow",
       text: "siguió el live",
@@ -129,14 +125,13 @@ function connectToLive(liveId) {
     });
   });
 
-  connection.on(WebcastEvent.GIFT, (data) => {
-    const userObj = data?.user || {};
-    const uniqueId = data?.uniqueId || userObj?.uniqueId || "";
-    const nickname = data?.nickname || userObj?.nickname || uniqueId || "Usuario";
-    const avatarUrl = data?.profilePictureUrl || userObj?.profilePictureUrl || "";
-    const giftName = data?.giftName || data?.giftDetails?.giftName || "Regalo";
+  tiktokChatConnection.on("gift", (data) => {
+    const uniqueId = data?.uniqueId || "";
+    const nickname = data?.nickname || uniqueId || "Usuario";
+    const avatarUrl = data?.profilePictureUrl || "";
+    const giftName = data?.giftName || data?.extendedGiftInfo?.name || "Regalo";
     const coins =
-      Number(data?.diamondCount || data?.giftDetails?.diamondCount || 0) *
+      Number(data?.diamondCount || data?.extendedGiftInfo?.diamondCount || 0) *
       Number(data?.repeatCount || 1);
     const lowerName = String(giftName).toLowerCase();
     const isDance =
@@ -160,13 +155,13 @@ function connectToLive(liveId) {
     });
   });
 
-  connection.on("disconnected", () => {
+  tiktokChatConnection.on("disconnected", () => {
     room.connected = false;
     room.connecting = false;
     console.log(`Desconectado de ${cleanId}`);
   });
 
-  connection.on("error", (err) => {
+  tiktokChatConnection.on("error", (err) => {
     room.error = err && err.message ? err.message : String(err);
   });
 }
