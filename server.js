@@ -23,6 +23,9 @@ const BRIDGE_KEY = process.env.BRIDGE_KEY;
 const recentComments = [];
 let nextCommentId = 1;
 
+// Acumulador de taps y datos de perfil por usuario
+const userStats = new Map();
+
 // Estado actual de la conexión hacia TikTok Live
 let activeLiveId = process.env.TIKTOK_USERNAME
   ? String(process.env.TIKTOK_USERNAME).trim().replace(/^@+/, "")
@@ -100,18 +103,59 @@ function extractAvatarUrl(event) {
   );
 }
 
-function recordComment(username, text, liveId, kind = "comment", avatarUrl = "") {
+function getOrCreateUserStat(username, avatarUrl = "") {
+  const cleanName = String(username || "").trim() || "Usuario";
+  const key = cleanName.toLowerCase();
+
+  let stat = userStats.get(key);
+  if (!stat) {
+    stat = {
+      username: cleanName,
+      avatarUrl: "",
+      taps: 0
+    };
+    userStats.set(key, stat);
+  }
+
+  if (cleanName && cleanName.toLowerCase() !== "usuario") {
+    stat.username = cleanName;
+  }
+  if (avatarUrl && String(avatarUrl).trim().startsWith("http")) {
+    stat.avatarUrl = String(avatarUrl).trim();
+  }
+
+  return stat;
+}
+
+function addUserTaps(username, count = 1, avatarUrl = "") {
+  const stat = getOrCreateUserStat(username, avatarUrl);
+  const parsed = Number(count);
+  const delta = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1;
+  stat.taps = Number(stat.taps || 0) + delta;
+  return stat;
+}
+
+function recordComment(username, text, liveId, kind = "comment", avatarUrl = "", extra = {}) {
   const cleanText = String(text || "");
   const cleanKind = String(kind || "comment");
   if (!cleanText.trim() && cleanKind === "comment") return null;
 
+  const stat = getOrCreateUserStat(username, avatarUrl);
+  const finalUsername = stat.username || String(username || "Usuario");
+  const finalAvatar = stat.avatarUrl || String(avatarUrl || "");
+  const currentTaps = Number(stat.taps || 0);
+
   const entry = {
     id: nextCommentId++,
     liveId: liveId || activeLiveId || "",
-    username: String(username || "Usuario"),
+    username: finalUsername,
     text: cleanText,
     kind: cleanKind,
-    avatarUrl: String(avatarUrl || "")
+    avatarUrl: finalAvatar,
+    taps: currentTaps,
+    likeCount: currentTaps,
+    tapCount: currentTaps,
+    ...extra
   };
 
   recentComments.push(entry);
@@ -176,6 +220,36 @@ function setActiveLive(requestedUsername) {
       });
       activeConnection = connection;
 
+      connection.on(WebcastEvent.LIKE, (event) => {
+        const usernameLike = extractUsername(event);
+        const avatarLike = extractAvatarUrl(event);
+        const rawCount =
+          event?.likeCount ??
+          event?.tapCount ??
+          event?.count ??
+          1;
+        const parsedCount = Number(rawCount);
+        const tapDelta = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 1;
+
+        const stat = addUserTaps(usernameLike, tapDelta, avatarLike);
+
+        console.log("[LIKE/TAP]", {
+          username: stat.username,
+          added: tapDelta,
+          totalTaps: stat.taps
+        });
+
+        broadcast({
+          type: "like",
+          liveId: cleanUser,
+          username: stat.username,
+          avatarUrl: stat.avatarUrl,
+          likeCount: tapDelta,
+          tapCount: tapDelta,
+          taps: stat.taps
+        });
+      });
+
       connection.on(WebcastEvent.CHAT, (event) => {
         const usernameChat = extractUsername(event);
         const textChat = event?.comment || event?.content || "";
@@ -187,16 +261,20 @@ function setActiveLive(requestedUsername) {
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
-            username: usernameChat,
+            username: stored.username,
             text: textChat,
             kind: "comment",
-            avatarUrl: avatarChat
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
           };
 
           console.log("[CHAT]", {
             id: payload.id,
             username: payload.username,
-            text: payload.text
+            text: payload.text,
+            taps: payload.taps
           });
           broadcast(payload);
         }
@@ -217,10 +295,13 @@ function setActiveLive(requestedUsername) {
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
-            username: usernameGift,
+            username: stored.username,
             text: giftName,
             kind: "gift",
-            avatarUrl: avatarGift
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
           };
 
           console.log("[GIFT]", {
@@ -252,10 +333,13 @@ function setActiveLive(requestedUsername) {
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
-            username: usernameFollow,
+            username: stored.username,
             text: "Te siguió",
             kind: "follow",
-            avatarUrl: avatarFollow
+            avatarUrl: stored.avatarUrl,
+            taps: stored.taps,
+            likeCount: stored.taps,
+            tapCount: stored.taps
           };
 
           console.log("[FOLLOW]", {
@@ -327,6 +411,19 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+app.get("/info", (req, res) => {
+  const rawUser = normalizeUsername(req.query.username || "");
+  const key = rawUser.toLowerCase();
+  const stat = key ? userStats.get(key) : null;
+
+  res.json({
+    found: Boolean(stat),
+    username: stat?.username || rawUser || "Usuario",
+    avatarUrl: stat?.avatarUrl || "",
+    taps: Number(stat?.taps || 0)
+  });
+});
+
 // Endpoint para que la APK consulte eventos nuevos y sincronice el ID del Live
 app.get("/comments", async (req, res) => {
   const requestedLiveId = normalizeUsername(req.query.liveId || "");
@@ -336,7 +433,24 @@ app.get("/comments", async (req, res) => {
 
   const afterRaw = Number(req.query.after ?? 0);
   const afterId = Number.isFinite(afterRaw) && afterRaw >= 0 ? afterRaw : 0;
-  const items = recentComments.filter((c) => c.id > afterId);
+  const items = recentComments
+    .filter((c) => c.id > afterId)
+    .map((c) => {
+      const key = String(c.username || "Usuario").trim().toLowerCase();
+      const stat = userStats.get(key);
+      const currentTaps = stat ? Number(stat.taps || 0) : Number(c.taps || 0);
+      const currentAvatar = (stat && stat.avatarUrl) || c.avatarUrl || "";
+      const currentUsername = (stat && stat.username) || c.username || "Usuario";
+
+      return {
+        ...c,
+        username: currentUsername,
+        avatarUrl: currentAvatar,
+        taps: currentTaps,
+        likeCount: currentTaps,
+        tapCount: currentTaps
+      };
+    });
 
   res.json({
     lastId: nextCommentId - 1,
@@ -393,16 +507,30 @@ app.post("/publish", (req, res) => {
   const username = String(req.body?.username || "Usuario");
   const avatarUrl = String(req.body?.avatarUrl || "");
   const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
+
+  if (kind === "like" || kind === "tap") {
+    const stat = addUserTaps(username, req.body?.likeCount ?? req.body?.tapCount ?? req.body?.count ?? 1, avatarUrl);
+    broadcast({
+      type: "like",
+      liveId: targetLive,
+      username: stat.username,
+      avatarUrl: stat.avatarUrl,
+      taps: stat.taps
+    });
+    return res.json({ success: true, taps: stat.taps });
+  }
+
   const stored = recordComment(username, text, targetLive, kind, avatarUrl);
 
   broadcast({
     type: "comment",
     id: stored ? stored.id : undefined,
     liveId: targetLive,
-    username,
+    username: stored ? stored.username : username,
     text,
     kind,
-    avatarUrl
+    avatarUrl: stored ? stored.avatarUrl : avatarUrl,
+    taps: stored ? stored.taps : 0
   });
 
   res.json({ success: true });
