@@ -19,12 +19,14 @@ const wss = new WebSocketServer({
 const PORT = process.env.PORT || 10000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY;
 
-// Historial en memoria para el polling HTTP de la APK (/comments?after=...)
+// Historial en memoria para el polling HTTP de la APK (/comments?after=...&liveId=...)
 const recentComments = [];
 let nextCommentId = 1;
 
 // Estado actual de la conexión hacia TikTok Live
-let activeLiveId = process.env.TIKTOK_USERNAME ? String(process.env.TIKTOK_USERNAME).trim() : "";
+let activeLiveId = process.env.TIKTOK_USERNAME
+  ? String(process.env.TIKTOK_USERNAME).trim().replace(/^@+/, "")
+  : "";
 let activeConnection = null;
 let isTikTokConnected = false;
 let activeRoomId = null;
@@ -37,19 +39,21 @@ function normalizeUsername(raw) {
     .replace(/^@+/, "");
 }
 
-function recordComment(username, text, liveId) {
+function recordComment(username, text, liveId, kind = "comment") {
   const cleanText = String(text || "");
-  if (!cleanText.trim()) return null;
+  const cleanKind = String(kind || "comment");
+  if (!cleanText.trim() && cleanKind === "comment") return null;
 
   const entry = {
     id: nextCommentId++,
     liveId: liveId || activeLiveId || "",
     username: String(username || "Usuario"),
-    text: cleanText
+    text: cleanText,
+    kind: cleanKind
   };
 
   recentComments.push(entry);
-  if (recentComments.length > 150) {
+  if (recentComments.length > 200) {
     recentComments.shift();
   }
 
@@ -117,7 +121,7 @@ function setActiveLive(requestedUsername) {
           event?.uniqueId ||
           "Usuario";
         const textChat = event?.comment || event?.content || "";
-        const stored = recordComment(usernameChat, textChat, cleanUser);
+        const stored = recordComment(usernameChat, textChat, cleanUser, "comment");
 
         if (stored) {
           const payload = {
@@ -125,7 +129,58 @@ function setActiveLive(requestedUsername) {
             id: stored.id,
             liveId: cleanUser,
             username: usernameChat,
-            text: textChat
+            text: textChat,
+            kind: "comment"
+          };
+
+          console.log(payload);
+          broadcast(payload);
+        }
+      });
+
+      connection.on(WebcastEvent.GIFT, (event) => {
+        const usernameGift =
+          event?.user?.displayId ||
+          event?.user?.uniqueId ||
+          event?.uniqueId ||
+          "Usuario";
+        const giftName =
+          event?.giftName ||
+          event?.extendedGiftInfo?.name ||
+          "Regalo";
+        const stored = recordComment(usernameGift, giftName, cleanUser, "gift");
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: usernameGift,
+            text: giftName,
+            kind: "gift"
+          };
+
+          console.log(payload);
+          broadcast(payload);
+        }
+      });
+
+      connection.on(WebcastEvent.FOLLOW, (event) => {
+        const usernameFollow =
+          event?.user?.displayId ||
+          event?.user?.uniqueId ||
+          event?.uniqueId ||
+          "Usuario";
+        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow");
+
+        if (stored) {
+          const payload = {
+            type: "comment",
+            id: stored.id,
+            liveId: cleanUser,
+            username: usernameFollow,
+            text: "Te siguió",
+            kind: "follow"
           };
 
           console.log(payload);
@@ -193,7 +248,7 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-// Endpoint para que la APK consulte comentarios nuevos y sincronice el ID del Live
+// Endpoint para que la APK consulte eventos nuevos y sincronice el ID del Live
 app.get("/comments", async (req, res) => {
   const requestedLiveId = normalizeUsername(req.query.liveId || "");
   if (requestedLiveId && requestedLiveId !== activeLiveId) {
@@ -248,8 +303,9 @@ app.post("/publish", (req, res) => {
     });
   }
 
+  const kind = String(req.body?.kind || "comment").trim() || "comment";
   const text = String(req.body?.text || "").slice(0, 500);
-  if (!text.trim()) {
+  if (!text.trim() && kind === "comment") {
     return res.status(400).json({
       error: "Comentario vacío"
     });
@@ -257,14 +313,15 @@ app.post("/publish", (req, res) => {
 
   const username = String(req.body?.username || "Usuario");
   const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
-  const stored = recordComment(username, text, targetLive);
+  const stored = recordComment(username, text, targetLive, kind);
 
   broadcast({
     type: "comment",
     id: stored ? stored.id : undefined,
     liveId: targetLive,
     username,
-    text
+    text,
+    kind
   });
 
   res.json({ success: true });
