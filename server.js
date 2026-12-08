@@ -19,7 +19,7 @@ const ControlEvent = TikTokConnector.ControlEvent || {
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "256kb" }));
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({
@@ -27,15 +27,20 @@ const wss = new WebSocketServer({
   path: "/ws"
 });
 
-const PORT = process.env.PORT || 10000;
-const BRIDGE_KEY = process.env.BRIDGE_KEY;
+const PORT = Number(process.env.PORT) || 10000;
+const BRIDGE_KEY = process.env.BRIDGE_KEY || "";
+const SIGN_API_KEY = process.env.SIGN_API_KEY ? String(process.env.SIGN_API_KEY).trim() : "";
+
+if (!BRIDGE_KEY) {
+  console.warn("[WARN] BRIDGE_KEY no está configurada; /publish devolverá 401.");
+}
 
 // Historial en memoria para el polling HTTP de la APK (/comments?after=...&liveId=...)
-const recentComments = [];
+let recentComments = [];
 let nextCommentId = 1;
 
 // Acumulador de taps y datos de perfil por usuario
-const userStats = new Map();
+let userStats = new Map();
 
 // Estado actual de la conexión hacia TikTok Live
 let activeLiveId = process.env.TIKTOK_USERNAME
@@ -45,6 +50,9 @@ let activeConnection = null;
 let isTikTokConnected = false;
 let activeRoomId = null;
 let lastTikTokError = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let manualDisconnect = false;
 let switchQueue = Promise.resolve();
 
 function normalizeUsername(raw) {
@@ -63,30 +71,30 @@ function firstNonEmptyString(candidates) {
 }
 
 function extractUniqueId(event) {
-  const candidates = [
+  return firstNonEmptyString([
     event?.user?.uniqueId,
     event?.user?.displayId,
     event?.sender?.uniqueId,
     event?.sender?.displayId,
     event?.uniqueId,
     event?.displayId
-  ];
-  return firstNonEmptyString(candidates);
+  ]);
 }
 
 function extractUsername(event) {
-  const candidates = [
-    event?.user?.uniqueId,
-    event?.user?.displayId,
-    event?.sender?.uniqueId,
-    event?.sender?.displayId,
-    event?.uniqueId,
-    event?.displayId,
-    event?.user?.nickname,
-    event?.sender?.nickname,
-    event?.nickname
-  ];
-  return firstNonEmptyString(candidates) || "Usuario";
+  return (
+    firstNonEmptyString([
+      event?.user?.uniqueId,
+      event?.user?.displayId,
+      event?.sender?.uniqueId,
+      event?.sender?.displayId,
+      event?.uniqueId,
+      event?.displayId,
+      event?.user?.nickname,
+      event?.sender?.nickname,
+      event?.nickname
+    ]) || "Usuario"
+  );
 }
 
 function extractAvatarUrlFromObject(obj) {
@@ -153,6 +161,12 @@ function shouldTriggerDanceGift(giftName, coins) {
   return isCapibara || isOver30Coins;
 }
 
+function resetLiveSessionState() {
+  recentComments = [];
+  nextCommentId = 1;
+  userStats = new Map();
+}
+
 function getOrCreateUserStat(username, avatarUrl = "", uniqueId = "") {
   const cleanHandle = String(uniqueId || "").trim();
   const cleanName = cleanHandle || String(username || "").trim() || "Usuario";
@@ -175,6 +189,7 @@ function getOrCreateUserStat(username, avatarUrl = "", uniqueId = "") {
   } else if (cleanName && cleanName.toLowerCase() !== "usuario") {
     stat.username = cleanName;
   }
+
   if (avatarUrl && String(avatarUrl).trim().startsWith("http")) {
     stat.avatarUrl = String(avatarUrl).trim();
   }
@@ -226,7 +241,6 @@ function recordComment(username, text, liveId, kind = "comment", avatarUrl = "",
 
 function broadcast(data) {
   const message = JSON.stringify(data);
-
   wss.clients.forEach((client) => {
     if (client.readyState === WebSocket.OPEN) {
       client.send(message);
@@ -234,41 +248,78 @@ function broadcast(data) {
   });
 }
 
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
 async function disconnectCurrentTikTok() {
+  clearReconnectTimer();
   isTikTokConnected = false;
   activeRoomId = null;
 
-  if (activeConnection) {
+  const conn = activeConnection;
+  activeConnection = null;
+
+  if (conn) {
     try {
-      activeConnection.removeAllListeners();
+      conn.removeAllListeners();
     } catch {
       // Ignora errores al limpiar listeners
     }
     try {
-      await activeConnection.disconnect();
+      await conn.disconnect();
     } catch {
       // Ignora errores al desconectar
     }
-    activeConnection = null;
   }
 }
 
-function setActiveLive(requestedUsername) {
+function scheduleReconnect(targetUser) {
+  if (manualDisconnect || !targetUser || targetUser !== activeLiveId) return;
+  clearReconnectTimer();
+
+  reconnectAttempts += 1;
+  const delayMs = Math.min(30000, 2000 * Math.pow(1.6, Math.min(reconnectAttempts - 1, 6)));
+
+  console.log(
+    `[RECONNECT] Reintentando conectar a @${targetUser} en ${Math.round(delayMs / 1000)}s (intento ${reconnectAttempts})`
+  );
+
+  reconnectTimer = setTimeout(() => {
+    if (!manualDisconnect && targetUser === activeLiveId && !isTikTokConnected) {
+      setActiveLive(targetUser, { forceReconnect: true, keepSession: true });
+    }
+  }, delayMs);
+}
+
+function setActiveLive(requestedUsername, options = {}) {
+  const { forceReconnect = false, keepSession = false } = options;
   const cleanUser = normalizeUsername(requestedUsername);
 
   switchQueue = switchQueue.then(async () => {
     if (!cleanUser) {
+      manualDisconnect = true;
       await disconnectCurrentTikTok();
       activeLiveId = "";
       lastTikTokError = "Falta ID del Live";
       return;
     }
 
-    if (cleanUser === activeLiveId && activeConnection && isTikTokConnected) {
+    const isSameLive = cleanUser === activeLiveId;
+    if (isSameLive && activeConnection && isTikTokConnected && !forceReconnect) {
       return;
     }
 
+    manualDisconnect = false;
     await disconnectCurrentTikTok();
+
+    if (!isSameLive && !keepSession) {
+      resetLiveSessionState();
+    }
+
     activeLiveId = cleanUser;
     lastTikTokError = null;
 
@@ -277,14 +328,16 @@ function setActiveLive(requestedUsername) {
         processInitialData: true,
         enableExtendedGiftInfo: false
       };
-      if (process.env.SIGN_API_KEY && String(process.env.SIGN_API_KEY).trim()) {
-        connectionOptions.signApiKey = String(process.env.SIGN_API_KEY).trim();
+      if (SIGN_API_KEY) {
+        connectionOptions.signApiKey = SIGN_API_KEY;
       }
 
       const connection = new TikTokLiveConnection(cleanUser, connectionOptions);
       activeConnection = connection;
 
       connection.on(WebcastEvent.LIKE, (event) => {
+        if (activeConnection !== connection) return;
+
         const handleLike = extractUniqueId(event);
         const usernameLike = extractUsername(event);
         const avatarLike = extractAvatarUrl(event);
@@ -296,15 +349,10 @@ function setActiveLive(requestedUsername) {
           event?.count ??
           1;
         const parsedCount = Number(rawCount);
-        const tapDelta = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 1;
+        const tapDelta =
+          Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 1;
 
         const stat = addUserTaps(usernameLike, tapDelta, avatarLike, handleLike);
-
-        console.log("[LIKE/TAP]", {
-          username: stat.username,
-          added: tapDelta,
-          totalTaps: stat.taps
-        });
 
         broadcast({
           type: "like",
@@ -320,17 +368,20 @@ function setActiveLive(requestedUsername) {
       });
 
       connection.on(WebcastEvent.CHAT, (event) => {
+        if (activeConnection !== connection) return;
+
         const handleChat = extractUniqueId(event);
         const usernameChat = extractUsername(event);
         const textChat = event?.comment || event?.content || event?.text || "";
         const avatarChat = extractAvatarUrl(event);
+
         const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat, {
           uniqueId: handleChat || usernameChat,
           displayId: handleChat || usernameChat
         });
 
         if (stored) {
-          const payload = {
+          broadcast({
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
@@ -343,19 +394,18 @@ function setActiveLive(requestedUsername) {
             taps: stored.taps,
             likeCount: stored.taps,
             tapCount: stored.taps
-          };
-
-          console.log("[CHAT]", {
-            id: payload.id,
-            username: payload.username,
-            text: payload.text,
-            taps: payload.taps
           });
-          broadcast(payload);
         }
       });
 
       connection.on(WebcastEvent.GIFT, (event) => {
+        if (activeConnection !== connection) return;
+
+        // En regalos con racha (giftType === 1), esperar a que termine la racha si repeatEnd está definido
+        if (event?.gift?.giftType === 1 && event?.repeatEnd === false) {
+          return;
+        }
+
         const handleGift = extractUniqueId(event);
         const usernameGift = extractUsername(event);
         const giftName =
@@ -384,7 +434,7 @@ function setActiveLive(requestedUsername) {
         );
 
         if (stored) {
-          const payload = {
+          broadcast({
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
@@ -400,32 +450,31 @@ function setActiveLive(requestedUsername) {
             taps: stored.taps,
             likeCount: stored.taps,
             tapCount: stored.taps
-          };
-
-          console.log("[GIFT]", {
-            id: payload.id,
-            username: payload.username,
-            text: payload.text,
-            coins: payload.coins,
-            triggerDance: payload.triggerDance,
-            hasAvatar: Boolean(payload.avatarUrl)
           });
-          broadcast(payload);
         }
       });
 
       connection.on(WebcastEvent.FOLLOW, (event) => {
+        if (activeConnection !== connection) return;
+
         const handleFollow = extractUniqueId(event);
         const usernameFollow = extractUsername(event);
         const avatarFollow = extractAvatarUrl(event);
 
-        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow, {
-          uniqueId: handleFollow || usernameFollow,
-          displayId: handleFollow || usernameFollow
-        });
+        const stored = recordComment(
+          usernameFollow,
+          "Te siguió",
+          cleanUser,
+          "follow",
+          avatarFollow,
+          {
+            uniqueId: handleFollow || usernameFollow,
+            displayId: handleFollow || usernameFollow
+          }
+        );
 
         if (stored) {
-          const payload = {
+          broadcast({
             type: "comment",
             id: stored.id,
             liveId: cleanUser,
@@ -438,29 +487,29 @@ function setActiveLive(requestedUsername) {
             taps: stored.taps,
             likeCount: stored.taps,
             tapCount: stored.taps
-          };
-
-          console.log("[FOLLOW]", {
-            id: payload.id,
-            username: payload.username,
-            avatarUrl: payload.avatarUrl || "(sin avatar)"
           });
-          broadcast(payload);
         }
       });
 
       connection.on(ControlEvent.ERROR, (err) => {
+        if (activeConnection !== connection) return;
         const msg = err?.info || err?.message || String(err || "Error de TikTok");
         lastTikTokError = msg;
-        console.error("TikTok event error:", msg);
+        console.error("[TIKTOK ERROR]", msg);
       });
 
       connection.on(ControlEvent.DISCONNECT, () => {
-        if (activeConnection === connection) {
-          isTikTokConnected = false;
-          activeRoomId = null;
-        }
-        console.log("Desconectado de TikTok Live:", cleanUser);
+        if (activeConnection !== connection) return;
+        isTikTokConnected = false;
+        activeRoomId = null;
+        console.log("[TIKTOK DISCONNECT] Desconectado de @" + cleanUser);
+        broadcast({
+          type: "status",
+          connected: false,
+          liveId: cleanUser,
+          roomId: null
+        });
+        scheduleReconnect(cleanUser);
       });
 
       const state = await connection.connect();
@@ -468,8 +517,10 @@ function setActiveLive(requestedUsername) {
         isTikTokConnected = true;
         activeRoomId = state?.roomId || null;
         lastTikTokError = null;
+        reconnectAttempts = 0;
       }
-      console.log("TikTok conectado a @" + cleanUser + ". Room:", state?.roomId);
+
+      console.log("[TIKTOK CONNECTED] @" + cleanUser + " | Room:", state?.roomId);
       broadcast({
         type: "status",
         connected: true,
@@ -478,16 +529,19 @@ function setActiveLive(requestedUsername) {
       });
     } catch (error) {
       const msg = error?.message || String(error);
-      isTikTokConnected = false;
-      activeRoomId = null;
+      if (activeConnection && activeConnection.username === cleanUser) {
+        isTikTokConnected = false;
+        activeRoomId = null;
+      }
       lastTikTokError = msg;
-      console.error("No se pudo conectar a TikTok (@" + cleanUser + "):", msg);
+      console.error("[TIKTOK CONNECT FAIL] @" + cleanUser + ":", msg);
       broadcast({
         type: "status",
         connected: false,
         liveId: cleanUser,
         error: msg
       });
+      scheduleReconnect(cleanUser);
     }
   });
 
@@ -523,14 +577,16 @@ app.get("/info", (req, res) => {
   });
 });
 
-app.get("/comments", async (req, res) => {
+app.get("/comments", (req, res) => {
   const requestedLiveId = normalizeUsername(req.query.liveId || "");
+  // Dispara el cambio en segundo plano para no bloquear el polling HTTP
   if (requestedLiveId && requestedLiveId !== activeLiveId) {
-    await setActiveLive(requestedLiveId);
+    setActiveLive(requestedLiveId);
   }
 
   const afterRaw = Number(req.query.after ?? 0);
   const afterId = Number.isFinite(afterRaw) && afterRaw >= 0 ? afterRaw : 0;
+
   const items = recentComments
     .filter((c) => c.id > afterId)
     .map((c) => {
@@ -566,26 +622,56 @@ app.get("/comments", async (req, res) => {
   });
 });
 
+// Heartbeat para mantener vivos los WebSockets detrás de Render
+const wsHeartbeat = setInterval(() => {
+  wss.clients.forEach((socket) => {
+    if (socket.isAlive === false) {
+      return socket.terminate();
+    }
+    socket.isAlive = false;
+    try {
+      socket.ping();
+    } catch {
+      socket.terminate();
+    }
+  });
+}, 25000);
+
+wss.on("close", () => {
+  clearInterval(wsHeartbeat);
+});
+
 wss.on("connection", (socket) => {
-  socket.send(JSON.stringify({
-    type: "connected",
-    message: "Bridge conectado",
-    liveId: activeLiveId,
-    connected: isTikTokConnected
-  }));
+  socket.isAlive = true;
+  socket.on("pong", () => {
+    socket.isAlive = true;
+  });
+
+  socket.send(
+    JSON.stringify({
+      type: "connected",
+      message: "Bridge conectado",
+      liveId: activeLiveId,
+      connected: isTikTokConnected,
+      roomId: activeRoomId,
+      error: lastTikTokError
+    })
+  );
 
   socket.on("message", async (raw) => {
     try {
       const data = JSON.parse(raw.toString());
       if (data.type === "subscribe" && data.liveId) {
         await setActiveLive(data.liveId);
-        socket.send(JSON.stringify({
-          type: "subscribed",
-          liveId: activeLiveId,
-          connected: isTikTokConnected,
-          roomId: activeRoomId,
-          error: lastTikTokError
-        }));
+        socket.send(
+          JSON.stringify({
+            type: "subscribed",
+            liveId: activeLiveId,
+            connected: isTikTokConnected,
+            roomId: activeRoomId,
+            error: lastTikTokError
+          })
+        );
       }
     } catch {
       // Ignora mensajes que no sean JSON válido
