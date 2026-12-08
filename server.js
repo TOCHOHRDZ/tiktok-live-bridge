@@ -103,6 +103,33 @@ function extractAvatarUrl(event) {
   );
 }
 
+function extractGiftCoins(event) {
+  const rawUnitCoins =
+    event?.gift?.diamondCount ??
+    event?.diamondCount ??
+    event?.extendedGiftInfo?.diamondCount ??
+    event?.giftCoins ??
+    event?.coins ??
+    0;
+  const unitCoins = Number(rawUnitCoins);
+  const safeUnit = Number.isFinite(unitCoins) && unitCoins > 0 ? unitCoins : 0;
+
+  const rawRepeat = event?.repeatCount ?? 1;
+  const repeat = Number(rawRepeat);
+  const safeRepeat = Number.isFinite(repeat) && repeat > 0 ? Math.floor(repeat) : 1;
+
+  // Si repeatEnd es true o repeatCount > 1, multiplica monedas del regalo por repetición
+  const totalCoins = event?.repeatEnd ? safeUnit * safeRepeat : safeUnit * safeRepeat;
+  return Math.max(0, Math.floor(totalCoins || safeUnit));
+}
+
+function shouldTriggerDanceGift(giftName, coins) {
+  const lower = String(giftName || "").toLowerCase();
+  const isCapibara = lower.includes("capibara") || lower.includes("capybara");
+  const isOver30Coins = Number(coins || 0) > 30;
+  return isCapibara || isOver30Coins;
+}
+
 function getOrCreateUserStat(username, avatarUrl = "") {
   const cleanName = String(username || "").trim() || "Usuario";
   const key = cleanName.toLowerCase();
@@ -225,7 +252,9 @@ function setActiveLive(requestedUsername) {
         const avatarLike = extractAvatarUrl(event);
         const rawCount =
           event?.likeCount ??
+          event?.totalLikeCount ??
           event?.tapCount ??
+          event?.repeatCount ??
           event?.count ??
           1;
         const parsedCount = Number(rawCount);
@@ -288,7 +317,22 @@ function setActiveLive(requestedUsername) {
           event?.gift?.name ||
           "Regalo";
         const avatarGift = extractAvatarUrl(event);
-        const stored = recordComment(usernameGift, giftName, cleanUser, "gift", avatarGift);
+        const coins = extractGiftCoins(event);
+        const triggerDance = shouldTriggerDanceGift(giftName, coins);
+        const effectiveKind = triggerDance ? "baile" : "gift";
+
+        const stored = recordComment(
+          usernameGift,
+          giftName,
+          cleanUser,
+          effectiveKind,
+          avatarGift,
+          {
+            coins,
+            diamondCount: coins,
+            triggerDance
+          }
+        );
 
         if (stored) {
           const payload = {
@@ -297,7 +341,10 @@ function setActiveLive(requestedUsername) {
             liveId: cleanUser,
             username: stored.username,
             text: giftName,
-            kind: "gift",
+            kind: effectiveKind,
+            coins,
+            diamondCount: coins,
+            triggerDance,
             avatarUrl: stored.avatarUrl,
             taps: stored.taps,
             likeCount: stored.taps,
@@ -308,6 +355,8 @@ function setActiveLive(requestedUsername) {
             id: payload.id,
             username: payload.username,
             text: payload.text,
+            coins: payload.coins,
+            triggerDance: payload.triggerDance,
             hasAvatar: Boolean(payload.avatarUrl)
           });
           broadcast(payload);
@@ -520,7 +569,18 @@ app.post("/publish", (req, res) => {
     return res.json({ success: true, taps: stat.taps });
   }
 
-  const stored = recordComment(username, text, targetLive, kind, avatarUrl);
+  const coins = Number(req.body?.coins ?? req.body?.diamondCount ?? 0) || 0;
+  const triggerDance =
+    kind === "baile" ||
+    Boolean(req.body?.triggerDance) ||
+    shouldTriggerDanceGift(text, coins);
+  const effectiveKind = triggerDance && kind === "gift" ? "baile" : kind;
+
+  const stored = recordComment(username, text, targetLive, effectiveKind, avatarUrl, {
+    coins,
+    diamondCount: coins,
+    triggerDance
+  });
 
   broadcast({
     type: "comment",
@@ -528,7 +588,10 @@ app.post("/publish", (req, res) => {
     liveId: targetLive,
     username: stored ? stored.username : username,
     text,
-    kind,
+    kind: effectiveKind,
+    coins,
+    diamondCount: coins,
+    triggerDance,
     avatarUrl: stored ? stored.avatarUrl : avatarUrl,
     taps: stored ? stored.taps : 0
   });
