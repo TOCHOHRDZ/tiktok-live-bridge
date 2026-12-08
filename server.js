@@ -49,26 +49,27 @@ function firstNonEmptyString(candidates) {
 }
 
 function extractUsername(event) {
-  const userObj = event?.user && typeof event.user === "object" ? event.user : {};
-  return (
-    firstNonEmptyString([
-      userObj.nickname,
-      event?.nickname,
-      userObj.displayId,
-      event?.displayId,
-      userObj.uniqueId,
-      event?.uniqueId
-    ]) || "Usuario"
-  );
+  const candidates = [
+    event?.user?.nickname,
+    event?.user?.uniqueId,
+    event?.user?.displayId,
+    event?.sender?.nickname,
+    event?.sender?.uniqueId,
+    event?.nickname,
+    event?.uniqueId,
+    event?.displayId
+  ];
+  return firstNonEmptyString(candidates) || "Usuario";
 }
 
 function extractAvatarUrlFromObject(obj) {
   if (!obj || typeof obj !== "object") return "";
 
-  const arrayFields = [
+  const fields = [
     obj.profilePictureUrl,
     obj.profilePicture?.url,
     obj.profilePicture?.urls,
+    obj.profilePicture,
     obj.avatarThumb,
     obj.avatarThumb?.url,
     obj.avatarThumb?.urls,
@@ -78,11 +79,11 @@ function extractAvatarUrlFromObject(obj) {
     obj.avatarLarge?.url
   ];
 
-  for (const field of arrayFields) {
+  for (const field of fields) {
     if (Array.isArray(field)) {
       const found = firstNonEmptyString(field);
       if (found) return found;
-    } else if (typeof field === "string" && field.trim()) {
+    } else if (typeof field === "string" && field.trim().startsWith("http")) {
       return field.trim();
     }
   }
@@ -93,6 +94,7 @@ function extractAvatarUrlFromObject(obj) {
 function extractAvatarUrl(event) {
   return (
     extractAvatarUrlFromObject(event?.user) ||
+    extractAvatarUrlFromObject(event?.sender) ||
     extractAvatarUrlFromObject(event) ||
     ""
   );
@@ -234,6 +236,15 @@ function setActiveLive(requestedUsername) {
       connection.on(WebcastEvent.FOLLOW, (event) => {
         const usernameFollow = extractUsername(event);
         const avatarFollow = extractAvatarUrl(event);
+
+        if (usernameFollow === "Usuario" || !avatarFollow) {
+          try {
+            console.log("[FOLLOW_RAW]", JSON.stringify(event).slice(0, 800));
+          } catch {
+            // Ignora si hay referencias circulares
+          }
+        }
+
         const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow);
 
         if (stored) {
