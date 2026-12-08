@@ -161,6 +161,32 @@ function shouldTriggerDanceGift(giftName, coins) {
   return isCapibara || isOver30Coins;
 }
 
+function buildTtsText(kind, username, text = "", coins = 0) {
+  const cleanUser = String(username || "Usuario")
+    .replace(/[_.-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const cleanMsg = String(text || "")
+    .replace(/https?:\/\/\S+/gi, "un enlace")
+    .replace(/([!?.,])\1+/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 220);
+
+  if (kind === "follow") {
+    return `${cleanUser} te empezó a seguir`;
+  }
+  if (kind === "gift" || kind === "baile") {
+    const safeCoins = Number(coins) || 0;
+    return safeCoins > 0
+      ? `${cleanUser} envió ${cleanMsg || "un regalo"} de ${safeCoins} monedas`
+      : `${cleanUser} envió ${cleanMsg || "un regalo"}`;
+  }
+  if (!cleanMsg) return "";
+  return `${cleanUser} dice: ${cleanMsg}`;
+}
+
 function resetLiveSessionState() {
   recentComments = [];
   nextCommentId = 1;
@@ -215,6 +241,7 @@ function recordComment(username, text, liveId, kind = "comment", avatarUrl = "",
   const finalUsername = stat.uniqueId || stat.username || String(username || "Usuario");
   const finalAvatar = stat.avatarUrl || String(avatarUrl || "");
   const currentTaps = Number(stat.taps || 0);
+  const ttsText = buildTtsText(cleanKind, finalUsername, cleanText, extra?.coins || 0);
 
   const entry = {
     id: nextCommentId++,
@@ -223,6 +250,7 @@ function recordComment(username, text, liveId, kind = "comment", avatarUrl = "",
     uniqueId: stat.uniqueId || finalUsername,
     displayId: stat.uniqueId || finalUsername,
     text: cleanText,
+    ttsText,
     kind: cleanKind,
     avatarUrl: finalAvatar,
     taps: currentTaps,
@@ -389,6 +417,7 @@ function setActiveLive(requestedUsername, options = {}) {
             uniqueId: stored.uniqueId,
             displayId: stored.displayId,
             text: textChat,
+            ttsText: stored.ttsText,
             kind: "comment",
             avatarUrl: stored.avatarUrl,
             taps: stored.taps,
@@ -401,7 +430,6 @@ function setActiveLive(requestedUsername, options = {}) {
       connection.on(WebcastEvent.GIFT, (event) => {
         if (activeConnection !== connection) return;
 
-        // En regalos con racha (giftType === 1), esperar a que termine la racha si repeatEnd está definido
         if (event?.gift?.giftType === 1 && event?.repeatEnd === false) {
           return;
         }
@@ -442,6 +470,7 @@ function setActiveLive(requestedUsername, options = {}) {
             uniqueId: stored.uniqueId,
             displayId: stored.displayId,
             text: giftName,
+            ttsText: stored.ttsText,
             kind: effectiveKind,
             coins,
             diamondCount: coins,
@@ -482,6 +511,7 @@ function setActiveLive(requestedUsername, options = {}) {
             uniqueId: stored.uniqueId,
             displayId: stored.displayId,
             text: "Te siguió",
+            ttsText: stored.ttsText,
             kind: "follow",
             avatarUrl: stored.avatarUrl,
             taps: stored.taps,
@@ -563,6 +593,80 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+app.get("/tts", (req, res) => {
+  res.type("html").send(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chat de Voz TikTok Live</title>
+  <style>
+    body { font-family: sans-serif; background: #111; color: #fff; padding: 20px; }
+    button { padding: 12px 18px; font-size: 16px; border-radius: 8px; border: 0; cursor: pointer; background: #00f2fe; color: #000; font-weight: bold; }
+    #log { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+    .item { background: #1e1e1e; padding: 10px 14px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h2>Chat de Voz Automático</h2>
+  <button id="enableBtn">Activar Voz</button>
+  <span id="status" style="margin-left:10px;">Esperando activar audio...</span>
+  <div id="log"></div>
+  <script>
+    const logEl = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+    const btn = document.getElementById("enableBtn");
+    let voiceEnabled = false;
+    let speaking = false;
+    const queue = [];
+
+    function pushLog(msg) {
+      const div = document.createElement("div");
+      div.className = "item";
+      div.textContent = msg;
+      logEl.prepend(div);
+      if (logEl.children.length > 30) logEl.removeChild(logEl.lastChild);
+    }
+
+    function nextSpeak() {
+      if (!voiceEnabled || speaking || queue.length === 0) return;
+      speaking = true;
+      const text = queue.shift();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = "es-MX";
+      utter.rate = 1.05;
+      utter.onend = () => { speaking = false; nextSpeak(); };
+      utter.onerror = () => { speaking = false; nextSpeak(); };
+      window.speechSynthesis.speak(utter);
+    }
+
+    btn.addEventListener("click", () => {
+      voiceEnabled = true;
+      statusEl.textContent = "Voz activada";
+      const warm = new SpeechSynthesisUtterance("Chat de voz activado");
+      warm.lang = "es-MX";
+      window.speechSynthesis.speak(warm);
+      nextSpeak();
+    });
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(proto + "//" + location.host + "/ws");
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.type === "comment" && data.ttsText) {
+          pushLog(data.ttsText);
+          if (queue.length > 15) queue.shift();
+          queue.push(data.ttsText);
+          nextSpeak();
+        }
+      } catch {}
+    };
+  </script>
+</body>
+</html>`);
+});
+
 app.get("/info", (req, res) => {
   const rawUser = normalizeUsername(req.query.username || "");
   const key = rawUser.toLowerCase();
@@ -579,7 +683,6 @@ app.get("/info", (req, res) => {
 
 app.get("/comments", (req, res) => {
   const requestedLiveId = normalizeUsername(req.query.liveId || "");
-  // Dispara el cambio en segundo plano para no bloquear el polling HTTP
   if (requestedLiveId && requestedLiveId !== activeLiveId) {
     setActiveLive(requestedLiveId);
   }
@@ -622,7 +725,6 @@ app.get("/comments", (req, res) => {
   });
 });
 
-// Heartbeat para mantener vivos los WebSockets detrás de Render
 const wsHeartbeat = setInterval(() => {
   wss.clients.forEach((socket) => {
     if (socket.isAlive === false) {
@@ -741,6 +843,7 @@ app.post("/publish", (req, res) => {
     uniqueId: stored ? stored.uniqueId : username,
     displayId: stored ? stored.displayId : username,
     text,
+    ttsText: stored ? stored.ttsText : buildTtsText(effectiveKind, username, text, coins),
     kind: effectiveKind,
     coins,
     diamondCount: coins,
