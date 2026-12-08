@@ -10,7 +10,8 @@ const WebcastEvent = TikTokConnector.WebcastEvent || {
   CHAT: "chat",
   LIKE: "like",
   GIFT: "gift",
-  FOLLOW: "follow"
+  FOLLOW: "follow",
+  SOCIAL: "social"
 };
 const ControlEvent = TikTokConnector.ControlEvent || {
   ERROR: "error",
@@ -323,6 +324,42 @@ function scheduleReconnect(targetUser) {
   }, delayMs);
 }
 
+function emitFollowEvent(event, cleanUser) {
+  const handleFollow = extractUniqueId(event);
+  const usernameFollow = extractUsername(event);
+  const avatarFollow = extractAvatarUrl(event);
+
+  const stored = recordComment(
+    usernameFollow,
+    "Te siguió",
+    cleanUser,
+    "follow",
+    avatarFollow,
+    {
+      uniqueId: handleFollow || usernameFollow,
+      displayId: handleFollow || usernameFollow
+    }
+  );
+
+  if (stored) {
+    broadcast({
+      type: "comment",
+      id: stored.id,
+      liveId: cleanUser,
+      username: stored.username,
+      uniqueId: stored.uniqueId,
+      displayId: stored.displayId,
+      text: "Te siguió",
+      ttsText: stored.ttsText,
+      kind: "follow",
+      avatarUrl: stored.avatarUrl,
+      taps: stored.taps,
+      likeCount: stored.taps,
+      tapCount: stored.taps
+    });
+  }
+}
+
 function setActiveLive(requestedUsername, options = {}) {
   const { forceReconnect = false, keepSession = false } = options;
   const cleanUser = normalizeUsername(requestedUsername);
@@ -485,39 +522,20 @@ function setActiveLive(requestedUsername, options = {}) {
 
       connection.on(WebcastEvent.FOLLOW, (event) => {
         if (activeConnection !== connection) return;
+        emitFollowEvent(event, cleanUser);
+      });
 
-        const handleFollow = extractUniqueId(event);
-        const usernameFollow = extractUsername(event);
-        const avatarFollow = extractAvatarUrl(event);
-
-        const stored = recordComment(
-          usernameFollow,
-          "Te siguió",
-          cleanUser,
-          "follow",
-          avatarFollow,
-          {
-            uniqueId: handleFollow || usernameFollow,
-            displayId: handleFollow || usernameFollow
-          }
-        );
-
-        if (stored) {
-          broadcast({
-            type: "comment",
-            id: stored.id,
-            liveId: cleanUser,
-            username: stored.username,
-            uniqueId: stored.uniqueId,
-            displayId: stored.displayId,
-            text: "Te siguió",
-            ttsText: stored.ttsText,
-            kind: "follow",
-            avatarUrl: stored.avatarUrl,
-            taps: stored.taps,
-            likeCount: stored.taps,
-            tapCount: stored.taps
-          });
+      const socialEventName = WebcastEvent.SOCIAL || "social";
+      connection.on(socialEventName, (event) => {
+        if (activeConnection !== connection) return;
+        const displayType = String(event?.displayType || event?.label || "").toLowerCase();
+        const textSocial = String(event?.comment || event?.content || event?.label || "").toLowerCase();
+        if (
+          displayType.includes("follow") ||
+          textSocial.includes("follow") ||
+          textSocial.includes("sigui")
+        ) {
+          emitFollowEvent(event, cleanUser);
         }
       });
 
