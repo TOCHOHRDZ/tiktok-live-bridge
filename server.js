@@ -51,29 +51,16 @@ function firstNonEmptyString(candidates) {
   return "";
 }
 
-function extractUniqueId(event) {
-  const candidates = [
-    event?.user?.uniqueId,
-    event?.user?.displayId,
-    event?.sender?.uniqueId,
-    event?.sender?.displayId,
-    event?.uniqueId,
-    event?.displayId
-  ];
-  return firstNonEmptyString(candidates);
-}
-
 function extractUsername(event) {
   const candidates = [
+    event?.user?.nickname,
     event?.user?.uniqueId,
     event?.user?.displayId,
-    event?.sender?.uniqueId,
-    event?.sender?.displayId,
-    event?.uniqueId,
-    event?.displayId,
-    event?.user?.nickname,
     event?.sender?.nickname,
-    event?.nickname
+    event?.sender?.uniqueId,
+    event?.nickname,
+    event?.uniqueId,
+    event?.displayId
   ];
   return firstNonEmptyString(candidates) || "Usuario";
 }
@@ -131,7 +118,8 @@ function extractGiftCoins(event) {
   const repeat = Number(rawRepeat);
   const safeRepeat = Number.isFinite(repeat) && repeat > 0 ? Math.floor(repeat) : 1;
 
-  const totalCoins = safeUnit * safeRepeat;
+  // Si repeatEnd es true o repeatCount > 1, multiplica monedas del regalo por repetición
+  const totalCoins = event?.repeatEnd ? safeUnit * safeRepeat : safeUnit * safeRepeat;
   return Math.max(0, Math.floor(totalCoins || safeUnit));
 }
 
@@ -142,26 +130,21 @@ function shouldTriggerDanceGift(giftName, coins) {
   return isCapibara || isOver30Coins;
 }
 
-function getOrCreateUserStat(username, avatarUrl = "", uniqueId = "") {
-  const cleanHandle = String(uniqueId || "").trim();
-  const cleanName = cleanHandle || String(username || "").trim() || "Usuario";
+function getOrCreateUserStat(username, avatarUrl = "") {
+  const cleanName = String(username || "").trim() || "Usuario";
   const key = cleanName.toLowerCase();
 
   let stat = userStats.get(key);
   if (!stat) {
     stat = {
       username: cleanName,
-      uniqueId: cleanHandle || cleanName,
       avatarUrl: "",
       taps: 0
     };
     userStats.set(key, stat);
   }
 
-  if (cleanHandle) {
-    stat.uniqueId = cleanHandle;
-    stat.username = cleanHandle;
-  } else if (cleanName && cleanName.toLowerCase() !== "usuario") {
+  if (cleanName && cleanName.toLowerCase() !== "usuario") {
     stat.username = cleanName;
   }
   if (avatarUrl && String(avatarUrl).trim().startsWith("http")) {
@@ -171,8 +154,8 @@ function getOrCreateUserStat(username, avatarUrl = "", uniqueId = "") {
   return stat;
 }
 
-function addUserTaps(username, count = 1, avatarUrl = "", uniqueId = "") {
-  const stat = getOrCreateUserStat(username, avatarUrl, uniqueId);
+function addUserTaps(username, count = 1, avatarUrl = "") {
+  const stat = getOrCreateUserStat(username, avatarUrl);
   const parsed = Number(count);
   const delta = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1;
   stat.taps = Number(stat.taps || 0) + delta;
@@ -184,9 +167,8 @@ function recordComment(username, text, liveId, kind = "comment", avatarUrl = "",
   const cleanKind = String(kind || "comment");
   if (!cleanText.trim() && cleanKind === "comment") return null;
 
-  const handle = String(extra?.uniqueId || extra?.displayId || "").trim();
-  const stat = getOrCreateUserStat(username, avatarUrl, handle);
-  const finalUsername = stat.uniqueId || stat.username || String(username || "Usuario");
+  const stat = getOrCreateUserStat(username, avatarUrl);
+  const finalUsername = stat.username || String(username || "Usuario");
   const finalAvatar = stat.avatarUrl || String(avatarUrl || "");
   const currentTaps = Number(stat.taps || 0);
 
@@ -194,8 +176,6 @@ function recordComment(username, text, liveId, kind = "comment", avatarUrl = "",
     id: nextCommentId++,
     liveId: liveId || activeLiveId || "",
     username: finalUsername,
-    uniqueId: stat.uniqueId || finalUsername,
-    displayId: stat.uniqueId || finalUsername,
     text: cleanText,
     kind: cleanKind,
     avatarUrl: finalAvatar,
@@ -268,7 +248,6 @@ function setActiveLive(requestedUsername) {
       activeConnection = connection;
 
       connection.on(WebcastEvent.LIKE, (event) => {
-        const handleLike = extractUniqueId(event);
         const usernameLike = extractUsername(event);
         const avatarLike = extractAvatarUrl(event);
         const rawCount =
@@ -281,7 +260,7 @@ function setActiveLive(requestedUsername) {
         const parsedCount = Number(rawCount);
         const tapDelta = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 1;
 
-        const stat = addUserTaps(usernameLike, tapDelta, avatarLike, handleLike);
+        const stat = addUserTaps(usernameLike, tapDelta, avatarLike);
 
         console.log("[LIKE/TAP]", {
           username: stat.username,
@@ -293,8 +272,6 @@ function setActiveLive(requestedUsername) {
           type: "like",
           liveId: cleanUser,
           username: stat.username,
-          uniqueId: stat.uniqueId,
-          displayId: stat.uniqueId,
           avatarUrl: stat.avatarUrl,
           likeCount: tapDelta,
           tapCount: tapDelta,
@@ -303,14 +280,10 @@ function setActiveLive(requestedUsername) {
       });
 
       connection.on(WebcastEvent.CHAT, (event) => {
-        const handleChat = extractUniqueId(event);
         const usernameChat = extractUsername(event);
         const textChat = event?.comment || event?.content || "";
         const avatarChat = extractAvatarUrl(event);
-        const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat, {
-          uniqueId: handleChat || usernameChat,
-          displayId: handleChat || usernameChat
-        });
+        const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat);
 
         if (stored) {
           const payload = {
@@ -318,8 +291,6 @@ function setActiveLive(requestedUsername) {
             id: stored.id,
             liveId: cleanUser,
             username: stored.username,
-            uniqueId: stored.uniqueId,
-            displayId: stored.displayId,
             text: textChat,
             kind: "comment",
             avatarUrl: stored.avatarUrl,
@@ -339,7 +310,6 @@ function setActiveLive(requestedUsername) {
       });
 
       connection.on(WebcastEvent.GIFT, (event) => {
-        const handleGift = extractUniqueId(event);
         const usernameGift = extractUsername(event);
         const giftName =
           event?.giftName ||
@@ -358,8 +328,6 @@ function setActiveLive(requestedUsername) {
           effectiveKind,
           avatarGift,
           {
-            uniqueId: handleGift || usernameGift,
-            displayId: handleGift || usernameGift,
             coins,
             diamondCount: coins,
             triggerDance
@@ -372,8 +340,6 @@ function setActiveLive(requestedUsername) {
             id: stored.id,
             liveId: cleanUser,
             username: stored.username,
-            uniqueId: stored.uniqueId,
-            displayId: stored.displayId,
             text: giftName,
             kind: effectiveKind,
             coins,
@@ -398,7 +364,6 @@ function setActiveLive(requestedUsername) {
       });
 
       connection.on(WebcastEvent.FOLLOW, (event) => {
-        const handleFollow = extractUniqueId(event);
         const usernameFollow = extractUsername(event);
         const avatarFollow = extractAvatarUrl(event);
 
@@ -410,10 +375,7 @@ function setActiveLive(requestedUsername) {
           }
         }
 
-        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow, {
-          uniqueId: handleFollow || usernameFollow,
-          displayId: handleFollow || usernameFollow
-        });
+        const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow);
 
         if (stored) {
           const payload = {
@@ -421,8 +383,6 @@ function setActiveLive(requestedUsername) {
             id: stored.id,
             liveId: cleanUser,
             username: stored.username,
-            uniqueId: stored.uniqueId,
-            displayId: stored.displayId,
             text: "Te siguió",
             kind: "follow",
             avatarUrl: stored.avatarUrl,
@@ -508,7 +468,6 @@ app.get("/info", (req, res) => {
   res.json({
     found: Boolean(stat),
     username: stat?.username || rawUser || "Usuario",
-    uniqueId: stat?.uniqueId || stat?.username || rawUser || "Usuario",
     avatarUrl: stat?.avatarUrl || "",
     taps: Number(stat?.taps || 0)
   });
@@ -526,21 +485,15 @@ app.get("/comments", async (req, res) => {
   const items = recentComments
     .filter((c) => c.id > afterId)
     .map((c) => {
-      const candidateName = String(
-        c.uniqueId || c.displayId || c.username || "Usuario"
-      ).trim();
-      const key = candidateName.toLowerCase();
+      const key = String(c.username || "Usuario").trim().toLowerCase();
       const stat = userStats.get(key);
       const currentTaps = stat ? Number(stat.taps || 0) : Number(c.taps || 0);
       const currentAvatar = (stat && stat.avatarUrl) || c.avatarUrl || "";
-      const currentUsername =
-        (stat && (stat.uniqueId || stat.username)) || candidateName || "Usuario";
+      const currentUsername = (stat && stat.username) || c.username || "Usuario";
 
       return {
         ...c,
         username: currentUsername,
-        uniqueId: currentUsername,
-        displayId: currentUsername,
         avatarUrl: currentAvatar,
         taps: currentTaps,
         likeCount: currentTaps,
@@ -600,24 +553,16 @@ app.post("/publish", (req, res) => {
     });
   }
 
-  const rawHandle = String(req.body?.uniqueId || req.body?.displayId || "").trim();
-  const username = rawHandle || String(req.body?.username || "Usuario");
+  const username = String(req.body?.username || "Usuario");
   const avatarUrl = String(req.body?.avatarUrl || "");
   const targetLive = normalizeUsername(req.body?.liveId || activeLiveId);
 
   if (kind === "like" || kind === "tap") {
-    const stat = addUserTaps(
-      username,
-      req.body?.likeCount ?? req.body?.tapCount ?? req.body?.count ?? 1,
-      avatarUrl,
-      rawHandle || username
-    );
+    const stat = addUserTaps(username, req.body?.likeCount ?? req.body?.tapCount ?? req.body?.count ?? 1, avatarUrl);
     broadcast({
       type: "like",
       liveId: targetLive,
       username: stat.username,
-      uniqueId: stat.uniqueId,
-      displayId: stat.uniqueId,
       avatarUrl: stat.avatarUrl,
       taps: stat.taps
     });
@@ -632,8 +577,6 @@ app.post("/publish", (req, res) => {
   const effectiveKind = triggerDance && kind === "gift" ? "baile" : kind;
 
   const stored = recordComment(username, text, targetLive, effectiveKind, avatarUrl, {
-    uniqueId: rawHandle || username,
-    displayId: rawHandle || username,
     coins,
     diamondCount: coins,
     triggerDance
@@ -644,8 +587,6 @@ app.post("/publish", (req, res) => {
     id: stored ? stored.id : undefined,
     liveId: targetLive,
     username: stored ? stored.username : username,
-    uniqueId: stored ? stored.uniqueId : username,
-    displayId: stored ? stored.displayId : username,
     text,
     kind: effectiveKind,
     coins,
