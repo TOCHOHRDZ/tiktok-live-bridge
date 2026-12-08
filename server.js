@@ -1,13 +1,24 @@
 import express from "express";
+import cors from "cors";
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
-import {
-  TikTokLiveConnection,
-  WebcastEvent,
-  ControlEvent
-} from "tiktok-live-connector";
+import * as TikTokConnector from "tiktok-live-connector";
+
+const TikTokLiveConnection =
+  TikTokConnector.TikTokLiveConnection || TikTokConnector.WebcastPushConnection;
+const WebcastEvent = TikTokConnector.WebcastEvent || {
+  CHAT: "chat",
+  LIKE: "like",
+  GIFT: "gift",
+  FOLLOW: "follow"
+};
+const ControlEvent = TikTokConnector.ControlEvent || {
+  ERROR: "error",
+  DISCONNECT: "disconnected"
+};
 
 const app = express();
+app.use(cors());
 app.use(express.json());
 
 const server = http.createServer(app);
@@ -305,7 +316,7 @@ function setActiveLive(requestedUsername) {
       connection.on(WebcastEvent.CHAT, (event) => {
         const handleChat = extractUniqueId(event);
         const usernameChat = extractUsername(event);
-        const textChat = event?.comment || event?.content || "";
+        const textChat = event?.comment || event?.content || event?.text || "";
         const avatarChat = extractAvatarUrl(event);
         const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat, {
           uniqueId: handleChat || usernameChat,
@@ -401,14 +412,6 @@ function setActiveLive(requestedUsername) {
         const handleFollow = extractUniqueId(event);
         const usernameFollow = extractUsername(event);
         const avatarFollow = extractAvatarUrl(event);
-
-        if (usernameFollow === "Usuario" || !avatarFollow) {
-          try {
-            console.log("[FOLLOW_RAW]", JSON.stringify(event).slice(0, 800));
-          } catch {
-            // Ignora si hay referencias circulares
-          }
-        }
 
         const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow, {
           uniqueId: handleFollow || usernameFollow,
@@ -514,7 +517,6 @@ app.get("/info", (req, res) => {
   });
 });
 
-// Endpoint para que la APK consulte eventos nuevos y sincronice el ID del Live
 app.get("/comments", async (req, res) => {
   const requestedLiveId = normalizeUsername(req.query.liveId || "");
   if (requestedLiveId && requestedLiveId !== activeLiveId) {
