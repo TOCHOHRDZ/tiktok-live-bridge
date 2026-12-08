@@ -1,17 +1,18 @@
-
 {
   "name": "tiktok-live-bridge",
   "version": "1.0.0",
+  "description": "Bridge server for TikTok Live events and comments",
+  "main": "server.js",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "cors": "^2.8.5",
     "express": "^4.21.2",
-    "ws": "^8.18.0",
-    "tiktok-live-connector": "^2.5.0"
+    "tiktok-live-connector": "^1.2.4"
   }
 }
