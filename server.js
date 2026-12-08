@@ -39,21 +39,63 @@ function normalizeUsername(raw) {
     .replace(/^@+/, "");
 }
 
-function extractAvatarUrl(userObj) {
-  if (!userObj || typeof userObj !== "object") return "";
-  if (Array.isArray(userObj.profilePictureUrl) && userObj.profilePictureUrl[0]) {
-    return String(userObj.profilePictureUrl[0]);
-  }
-  if (Array.isArray(userObj.profilePicture?.url) && userObj.profilePicture.url[0]) {
-    return String(userObj.profilePicture.url[0]);
-  }
-  if (Array.isArray(userObj.avatarThumb) && userObj.avatarThumb[0]) {
-    return String(userObj.avatarThumb[0]);
-  }
-  if (typeof userObj.profilePictureUrl === "string") {
-    return userObj.profilePictureUrl;
+function firstNonEmptyString(candidates) {
+  for (const item of candidates) {
+    if (typeof item === "string" && item.trim()) {
+      return item.trim();
+    }
   }
   return "";
+}
+
+function extractUsername(event) {
+  const userObj = event?.user && typeof event.user === "object" ? event.user : {};
+  return (
+    firstNonEmptyString([
+      userObj.nickname,
+      event?.nickname,
+      userObj.displayId,
+      event?.displayId,
+      userObj.uniqueId,
+      event?.uniqueId
+    ]) || "Usuario"
+  );
+}
+
+function extractAvatarUrlFromObject(obj) {
+  if (!obj || typeof obj !== "object") return "";
+
+  const arrayFields = [
+    obj.profilePictureUrl,
+    obj.profilePicture?.url,
+    obj.profilePicture?.urls,
+    obj.avatarThumb,
+    obj.avatarThumb?.url,
+    obj.avatarThumb?.urls,
+    obj.avatarMedium,
+    obj.avatarMedium?.url,
+    obj.avatarLarge,
+    obj.avatarLarge?.url
+  ];
+
+  for (const field of arrayFields) {
+    if (Array.isArray(field)) {
+      const found = firstNonEmptyString(field);
+      if (found) return found;
+    } else if (typeof field === "string" && field.trim()) {
+      return field.trim();
+    }
+  }
+
+  return "";
+}
+
+function extractAvatarUrl(event) {
+  return (
+    extractAvatarUrlFromObject(event?.user) ||
+    extractAvatarUrlFromObject(event) ||
+    ""
+  );
 }
 
 function recordComment(username, text, liveId, kind = "comment", avatarUrl = "") {
@@ -133,13 +175,9 @@ function setActiveLive(requestedUsername) {
       activeConnection = connection;
 
       connection.on(WebcastEvent.CHAT, (event) => {
-        const usernameChat =
-          event?.user?.displayId ||
-          event?.user?.uniqueId ||
-          event?.uniqueId ||
-          "Usuario";
+        const usernameChat = extractUsername(event);
         const textChat = event?.comment || event?.content || "";
-        const avatarChat = extractAvatarUrl(event?.user);
+        const avatarChat = extractAvatarUrl(event);
         const stored = recordComment(usernameChat, textChat, cleanUser, "comment", avatarChat);
 
         if (stored) {
@@ -153,22 +191,23 @@ function setActiveLive(requestedUsername) {
             avatarUrl: avatarChat
           };
 
-          console.log(payload);
+          console.log("[CHAT]", {
+            id: payload.id,
+            username: payload.username,
+            text: payload.text
+          });
           broadcast(payload);
         }
       });
 
       connection.on(WebcastEvent.GIFT, (event) => {
-        const usernameGift =
-          event?.user?.displayId ||
-          event?.user?.uniqueId ||
-          event?.uniqueId ||
-          "Usuario";
+        const usernameGift = extractUsername(event);
         const giftName =
           event?.giftName ||
           event?.extendedGiftInfo?.name ||
+          event?.gift?.name ||
           "Regalo";
-        const avatarGift = extractAvatarUrl(event?.user);
+        const avatarGift = extractAvatarUrl(event);
         const stored = recordComment(usernameGift, giftName, cleanUser, "gift", avatarGift);
 
         if (stored) {
@@ -182,18 +221,19 @@ function setActiveLive(requestedUsername) {
             avatarUrl: avatarGift
           };
 
-          console.log(payload);
+          console.log("[GIFT]", {
+            id: payload.id,
+            username: payload.username,
+            text: payload.text,
+            hasAvatar: Boolean(payload.avatarUrl)
+          });
           broadcast(payload);
         }
       });
 
       connection.on(WebcastEvent.FOLLOW, (event) => {
-        const usernameFollow =
-          event?.user?.displayId ||
-          event?.user?.uniqueId ||
-          event?.uniqueId ||
-          "Usuario";
-        const avatarFollow = extractAvatarUrl(event?.user);
+        const usernameFollow = extractUsername(event);
+        const avatarFollow = extractAvatarUrl(event);
         const stored = recordComment(usernameFollow, "Te siguió", cleanUser, "follow", avatarFollow);
 
         if (stored) {
@@ -207,7 +247,11 @@ function setActiveLive(requestedUsername) {
             avatarUrl: avatarFollow
           };
 
-          console.log(payload);
+          console.log("[FOLLOW]", {
+            id: payload.id,
+            username: payload.username,
+            avatarUrl: payload.avatarUrl || "(sin avatar)"
+          });
           broadcast(payload);
         }
       });
