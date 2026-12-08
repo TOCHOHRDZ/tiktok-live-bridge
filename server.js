@@ -273,9 +273,15 @@ function setActiveLive(requestedUsername) {
     lastTikTokError = null;
 
     try {
-      const connection = new TikTokLiveConnection(cleanUser, {
-        processInitialData: true
-      });
+      const connectionOptions = {
+        processInitialData: true,
+        enableExtendedGiftInfo: false
+      };
+      if (process.env.SIGN_API_KEY && String(process.env.SIGN_API_KEY).trim()) {
+        connectionOptions.signApiKey = String(process.env.SIGN_API_KEY).trim();
+      }
+
+      const connection = new TikTokLiveConnection(cleanUser, connectionOptions);
       activeConnection = connection;
 
       connection.on(WebcastEvent.LIKE, (event) => {
