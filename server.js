@@ -30,10 +30,27 @@ const wss = new WebSocketServer({
 
 const PORT = Number(process.env.PORT) || 10000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY || "";
-const SIGN_API_KEY = process.env.SIGN_API_KEY ? String(process.env.SIGN_API_KEY).trim() : "";
+
+function resolveSignApiKey() {
+  const raw =
+    process.env.SIGN_API_KEY ||
+    process.env.EULERSTREAM_API_KEY ||
+    process.env.TIKTOK_SIGN_API_KEY ||
+    "";
+  return String(raw).trim().replace(/^["']+|["']+$/g, "");
+}
+
+const SIGN_API_KEY = resolveSignApiKey();
 
 if (!BRIDGE_KEY) {
   console.warn("[WARN] BRIDGE_KEY no está configurada; /publish devolverá 401.");
+}
+if (!SIGN_API_KEY) {
+  console.warn(
+    "[WARN] No se detectó API key de EulerStream en variables de entorno (SIGN_API_KEY / EULERSTREAM_API_KEY)."
+  );
+} else {
+  console.log("[CONFIG] API key de EulerStream cargada correctamente.");
 }
 
 // Historial en memoria para el polling HTTP de la APK (/comments?after=...&liveId=...)
@@ -188,10 +205,14 @@ function buildTtsText(kind, username, text = "", coins = 0) {
   return `${cleanUser} dice: ${cleanMsg}`;
 }
 
-function resetLiveSessionState() {
+function resetLiveSessionState(liveIdForLog = "") {
   recentComments = [];
   nextCommentId = 1;
   userStats = new Map();
+  reconnectAttempts = 0;
+  console.log(
+    `[SESSION RESET] Historial, taps y perfiles limpiados${liveIdForLog ? ` para @${liveIdForLog}` : ""}.`
+  );
 }
 
 function getOrCreateUserStat(username, avatarUrl = "", uniqueId = "") {
@@ -381,20 +402,27 @@ function setActiveLive(requestedUsername, options = {}) {
     manualDisconnect = false;
     await disconnectCurrentTikTok();
 
-    if (!isSameLive && !keepSession) {
-      resetLiveSessionState();
+    // Limpia historial, taps y perfiles cada vez que se conecta a un live nuevo
+    if (!keepSession) {
+      resetLiveSessionState(cleanUser);
+      broadcast({
+        type: "session_reset",
+        liveId: cleanUser
+      });
     }
 
     activeLiveId = cleanUser;
     lastTikTokError = null;
 
     try {
+      const currentKey = resolveSignApiKey();
       const connectionOptions = {
         processInitialData: true,
         enableExtendedGiftInfo: false
       };
-      if (SIGN_API_KEY) {
-        connectionOptions.signApiKey = SIGN_API_KEY;
+
+      if (currentKey) {
+        connectionOptions.signApiKey = currentKey;
       }
 
       const connection = new TikTokLiveConnection(cleanUser, connectionOptions);
@@ -603,6 +631,7 @@ app.get("/", (req, res) => {
     tiktok: activeLiveId || "not configured",
     connected: isTikTokConnected,
     roomId: activeRoomId,
+    hasSignApiKey: Boolean(resolveSignApiKey()),
     lastError: lastTikTokError
   });
 });
