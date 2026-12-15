@@ -11,6 +11,7 @@ const WebcastEvent = TikTokConnector.WebcastEvent || {
   LIKE: "like",
   GIFT: "gift",
   FOLLOW: "follow",
+  MEMBER: "member",
   SOCIAL: "social"
 };
 const ControlEvent = TikTokConnector.ControlEvent || {
@@ -81,6 +82,9 @@ function normalizeUsername(raw) {
 
 function firstNonEmptyString(candidates) {
   for (const item of candidates) {
+    if (typeof item === "string" && item.trim().startsWith("http")) {
+      return item.trim();
+    }
     if (typeof item === "string" && item.trim()) {
       return item.trim();
     }
@@ -120,22 +124,29 @@ function extractAvatarUrlFromObject(obj) {
 
   const fields = [
     obj.profilePictureUrl,
+    obj.avatarUrl,
     obj.profilePicture?.url,
     obj.profilePicture?.urls,
+    obj.profilePicture?.urlList,
     obj.profilePicture,
     obj.avatarThumb,
     obj.avatarThumb?.url,
     obj.avatarThumb?.urls,
+    obj.avatarThumb?.urlList,
     obj.avatarMedium,
     obj.avatarMedium?.url,
+    obj.avatarMedium?.urls,
+    obj.avatarMedium?.urlList,
     obj.avatarLarge,
-    obj.avatarLarge?.url
+    obj.avatarLarge?.url,
+    obj.avatarLarge?.urls,
+    obj.avatarLarge?.urlList
   ];
 
   for (const field of fields) {
     if (Array.isArray(field)) {
       const found = firstNonEmptyString(field);
-      if (found) return found;
+      if (found && found.startsWith("http")) return found;
     } else if (typeof field === "string" && field.trim().startsWith("http")) {
       return field.trim();
     }
@@ -192,6 +203,9 @@ function buildTtsText(kind, username, text = "", coins = 0) {
     .trim()
     .slice(0, 220);
 
+  if (kind === "join") {
+    return `${cleanUser} entró al live`;
+  }
   if (kind === "follow") {
     return `${cleanUser} te empezó a seguir`;
   }
@@ -381,6 +395,42 @@ function emitFollowEvent(event, cleanUser) {
   }
 }
 
+function emitJoinEvent(event, cleanUser) {
+  const handleJoin = extractUniqueId(event);
+  const usernameJoin = extractUsername(event);
+  const avatarJoin = extractAvatarUrl(event);
+
+  const stored = recordComment(
+    usernameJoin,
+    "Entró al Live",
+    cleanUser,
+    "join",
+    avatarJoin,
+    {
+      uniqueId: handleJoin || usernameJoin,
+      displayId: handleJoin || usernameJoin
+    }
+  );
+
+  if (stored) {
+    broadcast({
+      type: "comment",
+      id: stored.id,
+      liveId: cleanUser,
+      username: stored.username,
+      uniqueId: stored.uniqueId,
+      displayId: stored.displayId,
+      text: "Entró al Live",
+      ttsText: stored.ttsText,
+      kind: "join",
+      avatarUrl: stored.avatarUrl,
+      taps: stored.taps,
+      likeCount: stored.taps,
+      tapCount: stored.taps
+    });
+  }
+}
+
 function setActiveLive(requestedUsername, options = {}) {
   const { forceReconnect = false, keepSession = false } = options;
   const cleanUser = normalizeUsername(requestedUsername);
@@ -402,7 +452,6 @@ function setActiveLive(requestedUsername, options = {}) {
     manualDisconnect = false;
     await disconnectCurrentTikTok();
 
-    // Limpia historial, taps y perfiles cada vez que se conecta a un live nuevo
     if (!keepSession) {
       resetLiveSessionState(cleanUser);
       broadcast({
@@ -553,6 +602,12 @@ function setActiveLive(requestedUsername, options = {}) {
         emitFollowEvent(event, cleanUser);
       });
 
+      const memberEventName = WebcastEvent.MEMBER || "member";
+      connection.on(memberEventName, (event) => {
+        if (activeConnection !== connection) return;
+        emitJoinEvent(event, cleanUser);
+      });
+
       const socialEventName = WebcastEvent.SOCIAL || "social";
       connection.on(socialEventName, (event) => {
         if (activeConnection !== connection) return;
@@ -564,6 +619,14 @@ function setActiveLive(requestedUsername, options = {}) {
           textSocial.includes("sigui")
         ) {
           emitFollowEvent(event, cleanUser);
+        } else if (
+          displayType.includes("join") ||
+          displayType.includes("enter") ||
+          displayType.includes("member") ||
+          textSocial.includes("joined") ||
+          textSocial.includes("entr")
+        ) {
+          emitJoinEvent(event, cleanUser);
         }
       });
 
@@ -638,6 +701,32 @@ app.get("/", (req, res) => {
 
 app.get("/health", (req, res) => {
   res.json({ status: "ok" });
+});
+
+app.get("/avatar", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  if (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://")) {
+    return res.status(400).send("URL inválida");
+  }
+  try {
+    const response = await fetch(rawUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        Referer: "https://www.tiktok.com/"
+      }
+    });
+    if (!response.ok) {
+      return res.status(response.status).send("Error descargando avatar");
+    }
+    const contentType = response.headers.get("content-type") || "image/jpeg";
+    const arrayBuffer = await response.arrayBuffer();
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.send(Buffer.from(arrayBuffer));
+  } catch (err) {
+    res.status(502).send("Fallo en proxy de avatar");
+  }
 });
 
 app.get("/tts", (req, res) => {
